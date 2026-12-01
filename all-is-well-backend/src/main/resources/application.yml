@@ -15,9 +15,15 @@ spring:
   application:
     name: all-is-well-backend
   datasource:
-    url: ${BOOKING_DATABASE_URL:jdbc:h2:file:./data/all-is-well}
-    username: sa
-    password: ""
+    url: ${BOOKING_DATABASE_URL:jdbc:sqlite:./data/teammate.db}
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 1
+      data-source-properties:
+        busy_timeout: 5000
+        foreign_keys: true
+        journal_mode: WAL
+        transaction_mode: IMMEDIATE
   sql:
     init:
       mode: always
@@ -37,6 +43,7 @@ app:
 
 booking:
   store: ${BOOKING_STORE:database}
+  legacy-h2-file: ${BOOKING_LEGACY_H2_FILE:./data/all-is-well.mv.db}
   redis-key: ${BOOKING_REDIS_KEY:all-is-well:booking:v1}
   log-file: ${BOOKING_LOG_FILE:logs/reservation-events.jsonl}
 

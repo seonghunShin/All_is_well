@@ -90,7 +90,8 @@ def server(jar, directory, mode):
     directory.mkdir()
     command = ["java", "-jar", str(jar), "--server.port=0", "--server.address=127.0.0.1",
                "--app.ignav.api-key=", "--booking.store=database", "--booking.admission-capacity=3",
-               "--spring.datasource.url=jdbc:h2:mem:trial;DB_CLOSE_DELAY=-1",
+               "--spring.datasource.url=jdbc:sqlite:trial.db", "--booking.legacy-h2-file=",
+               "--ADMIN_ID=", "--ADMIN_PASSWORD=",
                f"--traffic.mode={mode}", "--traffic.scores-file=scores.json",
                "--booking.log-file=events.jsonl"]
     with managed_process(command, directory, "spring.log") as process:

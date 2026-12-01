@@ -49,7 +49,7 @@ class AuthController {
 
     @GetMapping("/me")
     Profile me(HttpServletRequest request) {
-        return Profile.from(AccountSession.requireAccount(request.getSession(false)));
+        return Profile.from(accounts.requireCurrentAccount(AccountSession.requireAccount(request.getSession(false))));
     }
 
     @PostMapping("/logout")
@@ -93,9 +93,9 @@ class AuthController {
     record Login(String email, String password) {
     }
 
-    record Profile(String name, String email) {
+    record Profile(String name, String email, String role) {
         static Profile from(AccountSession.Account account) {
-            return new Profile(account.name(), account.email());
+            return new Profile(account.name(), account.email(), account.role());
         }
     }
 

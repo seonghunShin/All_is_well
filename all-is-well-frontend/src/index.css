@@ -1,1 +1,59 @@
-body { margin: 0; }
+body {
+  margin: 0;
+  font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, 'Helvetica Neue', 'Segoe UI', 'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', sans-serif;
+  background-color: #f8fafc;
+  color: #0f172a;
+}
+
+.hide-scrollbar {
+  scrollbar-width: none;
+}
+
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.site-header-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  max-width: 1200px;
+  min-height: 70px;
+  margin: 0 auto;
+  padding: 0 20px;
+}
+
+.site-header-account {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.site-header-admin {
+  padding: 8px 14px;
+  border: 1px solid #7c3aed;
+  border-radius: 8px;
+  background: #fff;
+  color: #7c3aed;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.site-header-admin[aria-current='page'] {
+  background: #7c3aed;
+  color: #fff;
+}
+
+@media (max-width: 640px) {
+  .site-header-content {
+    flex-wrap: wrap;
+    padding-block: 8px;
+  }
+
+  .site-header-account {
+    gap: 8px;
+  }
+}

@@ -4,7 +4,6 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.function.Function;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -18,18 +17,8 @@ class JdbcBookingStorage implements BookingStorage {
     JdbcBookingStorage(JdbcTemplate jdbc, ObjectMapper json) {
         this.jdbc = jdbc;
         this.json = json;
-        jdbc.execute("""
-                CREATE TABLE IF NOT EXISTS booking_state (
-                    id INT PRIMARY KEY,
-                    revision BIGINT NOT NULL,
-                    state_json CLOB NOT NULL
-                )
-                """);
-        try {
-            jdbc.update("INSERT INTO booking_state VALUES (1, 0, ?)", encode(new BookingState()));
-        } catch (DuplicateKeyException ignored) {
-            // The existing row is the durable booking state.
-        }
+        jdbc.update("INSERT INTO booking_state VALUES (1, 0, ?) ON CONFLICT(id) DO NOTHING",
+                encode(new BookingState()));
     }
 
     @Override

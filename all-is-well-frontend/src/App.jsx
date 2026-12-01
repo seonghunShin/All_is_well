@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AdminPage from './AdminPage.jsx';
+import DestinationBanner from './DestinationBanner.jsx';
 import { requestJson } from './api';
 import { useServerBooking } from './useServerBooking';
 
@@ -606,7 +608,7 @@ export default function App() {
   const [bookingsError, setBookingsError] = useState('');
   const [bookingsRefresh, setBookingsRefresh] = useState(0);
   const bookingsRequest = useRef(null);
-  const [page, setPage] = useState('home'); // 'home' | 'mypage'
+  const [page, setPage] = useState('home'); // 'home' | 'mypage' | 'admin'
   const [authModal, setAuthModal] = useState(null); // null | 'login' | 'signup'
   const [authError, setAuthError] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
@@ -726,6 +728,11 @@ export default function App() {
     void loadFlights(snapshot, 'outbound');
   };
 
+  const selectDestination = (airportCode) => {
+    setParams((previous) => ({ ...previous, arrival: airportCode }));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   function setFail(msg, status) {
     setErrorMsg(msg);
     setSearchErrorStatus(status);
@@ -766,7 +773,7 @@ export default function App() {
   const lowest = visible.length ? Math.min(...visible.map((f) => f.price)) : 0;
   const currency = visible[0]?.currency ?? 'KRW';
 
-  const saveUser = (u) => {
+  const saveUser = useCallback((u) => {
     bookingsRequest.current?.abort();
     setUser(u);
     setBookings([]);
@@ -774,7 +781,12 @@ export default function App() {
     setBookingsError('');
     setAccountError('');
     if (!u) setPage('home');
-  };
+  }, []);
+
+  const leaveAdmin = useCallback(() => {
+    saveUser(null);
+    setAccountError('관리자 권한을 다시 확인하려면 로그인해 주세요.');
+  }, [saveUser]);
 
   const runAction = (action) => {
     if (action.type === 'seat') setSeatFlight(action);
@@ -862,6 +874,7 @@ export default function App() {
   };
 
   const activeBookingCount = bookings.filter((b) => b.status === 'confirmed' && b.canCancel).length;
+  const isAdmin = user?.role === 'admin';
 
   const handleAuth = async (event) => {
     event.preventDefault();
@@ -1045,14 +1058,24 @@ export default function App() {
     <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc', color: '#0f172a', fontFamily: "'Pretendard', sans-serif" }}>
       {/* Header */}
       <header style={{ backgroundColor: '#fff', borderBottom: '1px solid #e2e8f0', position: 'sticky', top: 0, zIndex: 50 }}>
-        <div style={{ maxWidth: '1200px', margin: '0 auto', padding: '0 20px', height: '70px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <div className="site-header-content">
           <button type="button" onClick={() => setPage('home')} aria-label="홈으로" style={{ display: 'flex', alignItems: 'center', gap: '8px', border: 'none', background: 'none', cursor: 'pointer', padding: 0 }}>
             <span style={{ fontSize: '28px' }}>🛫</span>
             <span style={{ fontSize: '22px', fontWeight: 800, color: '#0369a1' }}>All is well 항공</span>
           </button>
           {user ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <div className="site-header-account">
               <span style={{ fontWeight: 600 }}>👤 {user.name}님</span>
+              {isAdmin && (
+                <button
+                  type="button"
+                  className="site-header-admin"
+                  onClick={() => setPage('admin')}
+                  aria-current={page === 'admin' ? 'page' : undefined}
+                >
+                  회원 관리
+                </button>
+              )}
               <button
                 type="button"
                 onClick={openBookings}
@@ -1075,6 +1098,10 @@ export default function App() {
 
       {page === 'mypage' && user && (
         <MyPage user={user} bookings={bookings} loading={bookingsLoading} error={bookingsError} onCancel={cancelBooking} onBack={() => setPage('home')} />
+      )}
+
+      {page === 'admin' && isAdmin && (
+        <AdminPage email={user.email} onBack={() => setPage('home')} onAccessLost={leaveAdmin} />
       )}
 
       {(page === 'home' || !user) && (
@@ -1139,6 +1166,8 @@ export default function App() {
           </div>
         </div>
       </section>
+
+      <DestinationBanner onSelectDestination={selectDestination} />
 
       {/* Results */}
       {status !== 'idle' && (
@@ -1276,9 +1305,11 @@ export default function App() {
                 <input type="text" placeholder="이름" autoComplete="name" value={signupForm.name} onChange={(e) => setSignupForm({ ...signupForm, name: e.target.value })} style={inputStyle} />
               )}
               <input
-                type="email"
-                placeholder="이메일"
-                autoComplete="email"
+                type={authModal === 'login' ? 'text' : 'email'}
+                placeholder={authModal === 'login' ? '이메일 또는 관리자 ID' : '이메일'}
+                aria-label={authModal === 'login' ? '이메일 또는 관리자 ID' : '이메일'}
+                autoComplete={authModal === 'login' ? 'username' : 'email'}
+                autoCapitalize="none"
                 value={authModal === 'login' ? loginForm.email : signupForm.email}
                 onChange={(e) => (authModal === 'login' ? setLoginForm({ ...loginForm, email: e.target.value }) : setSignupForm({ ...signupForm, email: e.target.value }))}
                 style={inputStyle}

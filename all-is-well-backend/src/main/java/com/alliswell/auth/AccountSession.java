@@ -16,6 +16,14 @@ public final class AccountSession {
     }
 
     static Account requireAccount(HttpSession session) {
+        Account account = current(session);
+        if (account != null) {
+            return account;
+        }
+        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "로그인이 필요해요.");
+    }
+
+    static Account current(HttpSession session) {
         if (session != null) {
             try {
                 if (session.getAttribute(ACCOUNT) instanceof Account account) {
@@ -25,7 +33,7 @@ public final class AccountSession {
                 // A concurrent logout has already invalidated this session.
             }
         }
-        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "로그인이 필요해요.");
+        return null;
     }
 
     static void start(HttpServletRequest request, Account account) {
@@ -44,6 +52,6 @@ public final class AccountSession {
         }
     }
 
-    record Account(String id, String name, String email) {
+    record Account(String id, String name, String email, String role, long sessionVersion) {
     }
 }
