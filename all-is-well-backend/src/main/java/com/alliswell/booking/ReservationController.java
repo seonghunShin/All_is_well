@@ -40,6 +40,12 @@ class ReservationController {
         return reservations.status(token);
     }
 
+    @DeleteMapping("/queue")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void withdraw(@RequestHeader(name = TOKEN_HEADER, required = false) String token) {
+        reservations.withdraw(null, token);
+    }
+
     @PostMapping("/holds")
     @ResponseStatus(HttpStatus.CREATED)
     ReservationService.HoldView hold(@RequestHeader(name = TOKEN_HEADER, required = false) String token,

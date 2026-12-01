@@ -39,3 +39,8 @@ booking:
   store: ${BOOKING_STORE:database}
   redis-key: ${BOOKING_REDIS_KEY:all-is-well:booking:v1}
   log-file: ${BOOKING_LOG_FILE:logs/reservation-events.jsonl}
+
+traffic:
+  mode: ${TRAFFIC_MODE:off}
+  scores-file: ${TRAFFIC_SCORES_FILE:logs/traffic-scores.json}
+  max-score-age: ${TRAFFIC_MAX_SCORE_AGE:PT15S}

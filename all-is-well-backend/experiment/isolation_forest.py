@@ -51,7 +51,7 @@ class Observation:
     rule_flag: bool
 
 
-def read_events(path):
+def read_events(path, model_events_only=False):
     events = []
     with path.open(encoding="utf-8-sig") as source:
         for line_number, line in enumerate(source, 1):
@@ -59,21 +59,27 @@ def read_events(path):
                 continue
             try:
                 data = json.loads(line)
-                session_id = data["sessionId"]
-                action = data["action"]
-                outcome = data["outcome"]
-                timestamp = datetime.fromisoformat(data["timestamp"])
-                if timestamp.utcoffset() is None:
-                    raise ValueError("timestamp에 시간대가 필요합니다")
-                if not all(
-                    isinstance(value, str) and value.strip()
-                    for value in (session_id, action, outcome)
-                ):
-                    raise ValueError("sessionId, action, outcome은 문자열이어야 합니다")
-                events.append(Event(session_id, action, outcome, timestamp))
+                if model_events_only and isinstance(data, dict) and data.get("action") not in ACTIONS:
+                    continue
+                events.append(parse_event(data))
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"{path}:{line_number} {error}") from error
     return events
+
+
+def parse_event(data):
+    session_id = data["sessionId"]
+    action = data["action"]
+    outcome = data["outcome"]
+    timestamp = datetime.fromisoformat(data["timestamp"])
+    if timestamp.utcoffset() is None:
+        raise ValueError("timestamp에 시간대가 필요합니다")
+    if not all(
+        isinstance(value, str) and value.strip()
+        for value in (session_id, action, outcome)
+    ):
+        raise ValueError("sessionId, action, outcome은 문자열이어야 합니다")
+    return Event(session_id, action, outcome, timestamp)
 
 
 def read_labels(path):
@@ -165,6 +171,26 @@ def classification(rows, flag):
     }
 
 
+def fit_detector(training, calibration, target_fpr, seed):
+    if {row.session_id for row in training} & {row.session_id for row in calibration}:
+        raise ValueError("학습과 기준 설정에 같은 세션을 사용했습니다")
+    if len(training) < 10 or len(calibration) < 10:
+        raise ValueError("학습과 기준 설정에는 각각 10세션 이상이 필요합니다")
+    if not 0 <= target_fpr < 1:
+        raise ValueError("목표 오탐률은 0 이상 1 미만이어야 합니다")
+
+    from sklearn.ensemble import IsolationForest
+
+    model = IsolationForest(n_estimators=100, random_state=seed)
+    model.fit([row.features for row in training])
+    calibration_scores = sorted(
+        -model.score_samples([row.features for row in calibration])
+    )
+    exceed_count = math.floor(len(calibration) * target_fpr)
+    threshold = float(calibration_scores[len(calibration) - exceed_count - 1])
+    return model, threshold, calibration_scores
+
+
 def run_experiment(training, calibration, evaluation, labels, target_fpr, seed):
     splits = [
         {row.session_id for row in batch}
@@ -177,15 +203,9 @@ def run_experiment(training, calibration, evaluation, labels, target_fpr, seed):
     if labels is not None and set(labels) != splits[2]:
         raise ValueError("평가 라벨은 평가 로그의 세션과 정확히 일치해야 합니다")
 
-    from sklearn.ensemble import IsolationForest
-
-    model = IsolationForest(n_estimators=100, random_state=seed)
-    model.fit([row.features for row in training])
-    calibration_scores = sorted(
-        -model.score_samples([row.features for row in calibration])
+    model, threshold, calibration_scores = fit_detector(
+        training, calibration, target_fpr, seed
     )
-    exceed_count = math.floor(len(calibration) * target_fpr)
-    threshold = float(calibration_scores[len(calibration) - exceed_count - 1])
 
     scores = -model.score_samples([row.features for row in evaluation])
     rows = []

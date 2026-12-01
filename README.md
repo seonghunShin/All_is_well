@@ -1,5 +1,7 @@
 # All is well · 전체 React 프론트엔드
 
+Spring Boot와 연결된 시연본은 `all-is-well-frontend`와 `all-is-well-backend`에서 실행합니다. [통합본 실행 및 비교 실험 안내](all-is-well-backend/README.md)
+
 Ignav 항공편 조회에서 체험 예약까지 이어지는 React SPA입니다. 왕복 화면에서는 가는 편과 오는 편의 편도 운임을 각각 조회해 표시합니다. 계정, 좌석 선택, 결제, 관리자 운영은 브라우저에서 동작하는 시뮬레이션입니다.
 
 ## 실행

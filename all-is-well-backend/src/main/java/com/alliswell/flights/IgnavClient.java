@@ -14,21 +14,27 @@ import org.springframework.web.client.RestClientException;
 
 @Component
 class IgnavClient {
-    private final RestClient client;
     private final String apiKey;
 
     IgnavClient(@Value("${app.ignav.api-key:}") String apiKey) {
         this.apiKey = apiKey.trim();
+    }
+
+    private static RestClient createClient() {
         HttpClient httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .build();
         JdkClientHttpRequestFactory factory = new JdkClientHttpRequestFactory(httpClient);
         factory.setReadTimeout(Duration.ofSeconds(25));
-        this.client = RestClient.builder()
+        return RestClient.builder()
                 .baseUrl("https://ignav.com/api")
                 .requestFactory(factory)
                 .build();
+    }
+
+    private static final class ClientHolder {
+        private static final RestClient CLIENT = createClient();
     }
 
     JsonNode post(String path, Map<String, Object> body) {
@@ -36,7 +42,7 @@ class IgnavClient {
             throw new FlightRequestException(503, "서버의 항공권 API 키 설정을 확인해주세요.");
         }
         try {
-            JsonNode response = client.post()
+            JsonNode response = ClientHolder.CLIENT.post()
                     .uri(path)
                     .header("X-Api-Key", apiKey)
                     .contentType(MediaType.APPLICATION_JSON)

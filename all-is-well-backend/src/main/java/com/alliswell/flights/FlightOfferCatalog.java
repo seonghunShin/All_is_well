@@ -13,6 +13,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -36,6 +37,32 @@ public class FlightOfferCatalog {
     private static final Set<String> KOREAN_AIRPORTS = Set.of(
             "ICN", "GMP", "PUS", "CJU", "TAE", "CJJ", "KWJ", "RSU", "USN",
             "KPO", "HIN", "KUV", "WJU", "MWX", "YNY");
+    private static final Map<String, String> AIRPORT_TIMEZONES = Map.ofEntries(
+            Map.entry("NRT", "Asia/Tokyo"), Map.entry("HND", "Asia/Tokyo"),
+            Map.entry("KIX", "Asia/Tokyo"), Map.entry("FUK", "Asia/Tokyo"),
+            Map.entry("CTS", "Asia/Tokyo"), Map.entry("NGO", "Asia/Tokyo"), Map.entry("OKA", "Asia/Tokyo"),
+            Map.entry("PEK", "Asia/Shanghai"), Map.entry("PKX", "Asia/Shanghai"),
+            Map.entry("PVG", "Asia/Shanghai"), Map.entry("SHA", "Asia/Shanghai"),
+            Map.entry("CAN", "Asia/Shanghai"), Map.entry("SZX", "Asia/Shanghai"),
+            Map.entry("TPE", "Asia/Taipei"), Map.entry("TSA", "Asia/Taipei"),
+            Map.entry("HKG", "Asia/Hong_Kong"), Map.entry("MFM", "Asia/Macau"),
+            Map.entry("BKK", "Asia/Bangkok"), Map.entry("DMK", "Asia/Bangkok"),
+            Map.entry("SIN", "Asia/Singapore"), Map.entry("KUL", "Asia/Kuala_Lumpur"),
+            Map.entry("MNL", "Asia/Manila"), Map.entry("CEB", "Asia/Manila"),
+            Map.entry("HAN", "Asia/Ho_Chi_Minh"), Map.entry("SGN", "Asia/Ho_Chi_Minh"),
+            Map.entry("DAD", "Asia/Ho_Chi_Minh"),
+            Map.entry("JFK", "America/New_York"), Map.entry("EWR", "America/New_York"),
+            Map.entry("BOS", "America/New_York"), Map.entry("IAD", "America/New_York"),
+            Map.entry("ORD", "America/Chicago"), Map.entry("DFW", "America/Chicago"),
+            Map.entry("DEN", "America/Denver"), Map.entry("LAX", "America/Los_Angeles"),
+            Map.entry("SFO", "America/Los_Angeles"), Map.entry("SEA", "America/Los_Angeles"),
+            Map.entry("LAS", "America/Los_Angeles"), Map.entry("HNL", "Pacific/Honolulu"),
+            Map.entry("LHR", "Europe/London"), Map.entry("CDG", "Europe/Paris"),
+            Map.entry("FRA", "Europe/Berlin"), Map.entry("AMS", "Europe/Amsterdam"),
+            Map.entry("FCO", "Europe/Rome"), Map.entry("DXB", "Asia/Dubai"),
+            Map.entry("DOH", "Asia/Qatar"), Map.entry("SYD", "Australia/Sydney"),
+            Map.entry("MEL", "Australia/Melbourne"), Map.entry("BNE", "Australia/Brisbane"),
+            Map.entry("AKL", "Pacific/Auckland"));
     private static final List<SyntheticAirline> AIRLINES = List.of(
             new SyntheticAirline("연습항공 (가상)", "PR", 0.70, 6),
             new SyntheticAirline("데모에어 (가상)", "DM", 0.78, 8),
@@ -107,7 +134,7 @@ public class FlightOfferCatalog {
             Offer offer = new Offer(offerId(), flightId, "virtual", flightId, carrier.name(), flightNumber,
                     route, date.toString(), departure.format(TIME), arrival.format(TIME),
                     daysBetween(departure, arrival), duration, cabin, passengers, fare, "KRW",
-                    departureAt, offerExpiry(departureAt), layout(cabin, "KRW"));
+                    departureAt, offerExpiry(departureAt), layout(cabin, "KRW"), departureAt.plusSeconds(duration * 60L));
             results.add(new VirtualFlight(flightId, register(offer), true, route, offer.date(),
                     carrier.name(), flightNumber, departure.toString(), offer.depTime(), offer.arrTime(),
                     offer.dayDiff(), duration, 0, List.of(), price, fare, "KRW", false));
@@ -135,7 +162,7 @@ public class FlightOfferCatalog {
             JsonNode last = segments.get(segments.size() - 1);
             LocalDateTime departure = LocalDateTime.parse(first.path("departure_time_local").asText());
             LocalDateTime arrival = LocalDateTime.parse(last.path("arrival_time_local").asText());
-            Instant departureAt = departureInstant(first, departure);
+            Instant departureAt = segmentInstant(first, departure, "departure");
             if (departureAt == null || !departureAt.isAfter(clock.instant())) {
                 return null;
             }
@@ -156,29 +183,52 @@ public class FlightOfferCatalog {
                     first.path("operating_carrier_name").asText("항공사 정보 없음"));
             Integer duration = leg.path("duration_minutes").canConvertToInt()
                     ? leg.path("duration_minutes").asInt() : null;
+            Instant arrivalAt = segmentInstant(last, arrival, "arrival");
+            if (arrivalAt == null) {
+                arrivalAt = arrivalFromDuration(departureAt, duration);
+            }
+            if (arrivalAt != null && !arrivalAt.isAfter(departureAt)) {
+                arrivalAt = null;
+            }
             String flightKey = "real-" + hash(cabin + "|" + String.join(";", inventory));
             String route = first.path("departure_airport").asText()
                     + " → " + last.path("arrival_airport").asText();
             return new Offer(offerId(), flightKey, "real", originalId, airline, String.join(", ", flightNumbers),
                     route, departure.toLocalDate().toString(), departure.format(TIME), arrival.format(TIME),
                     daysBetween(departure, arrival), duration, cabin, passengers, fare, currency,
-                    departureAt, offerExpiry(departureAt), layout(cabin, currency));
+                    departureAt, offerExpiry(departureAt), layout(cabin, currency), arrivalAt);
         } catch (java.time.DateTimeException error) {
             return null;
         }
     }
 
-    private static Instant departureInstant(JsonNode first, LocalDateTime departure) {
-        String utc = first.path("departure_time_utc").asText("");
+    private static Instant segmentInstant(JsonNode segment, LocalDateTime local, String endpoint) {
+        String utc = segment.path(endpoint + "_time_utc").asText("");
         if (!utc.isBlank()) {
-            return OffsetDateTime.parse(utc).toInstant();
+            try {
+                return OffsetDateTime.parse(utc).toInstant();
+            } catch (java.time.DateTimeException noOffset) {
+                // The explicitly named UTC field can also contain an ISO value without its Z suffix.
+                return LocalDateTime.parse(utc).toInstant(ZoneOffset.UTC);
+            }
         }
-        String zone = first.path("departure_timezone").asText("");
-        if (!zone.isBlank()) {
-            return departure.atZone(ZoneId.of(zone)).toInstant();
+        String zoneName = segment.path(endpoint + "_timezone").asText("");
+        if (zoneName.isBlank()) {
+            String airport = segment.path(endpoint + "_airport").asText("");
+            zoneName = KOREAN_AIRPORTS.contains(airport) ? FlightLookup.SEOUL.getId()
+                    : AIRPORT_TIMEZONES.get(airport);
         }
-        return KOREAN_AIRPORTS.contains(first.path("departure_airport").asText())
-                ? departure.atZone(FlightLookup.SEOUL).toInstant() : null;
+        if (zoneName == null || zoneName.isBlank()) {
+            return null;
+        }
+        var offsets = ZoneId.of(zoneName).getRules().getValidOffsets(local);
+        // Do not guess during an ambiguous or nonexistent daylight-saving local time.
+        return offsets.size() == 1 ? local.toInstant(offsets.get(0)) : null;
+    }
+
+    private static Instant arrivalFromDuration(Instant departure, Integer durationMinutes) {
+        return departure != null && durationMinutes != null && durationMinutes > 0 && durationMinutes <= 10_080
+                ? departure.plusSeconds(durationMinutes * 60L) : null;
     }
 
     private static Map<String, Integer> layout(String cabin, String currency) {
@@ -285,7 +335,16 @@ public class FlightOfferCatalog {
     public record Offer(String id, String flightKey, String kind, String flightId, String airline,
                         String flightNums, String route, String date, String depTime, String arrTime, int dayDiff,
                         Integer durationMin, String cabin, int passengers, BigDecimal fare, String currency,
-                        Instant departureAt, Instant expiresAt, Map<String, Integer> seats) {}
+                        Instant departureAt, Instant expiresAt, Map<String, Integer> seats, Instant arrivalAt) {
+        public Offer(String id, String flightKey, String kind, String flightId, String airline,
+                     String flightNums, String route, String date, String depTime, String arrTime, int dayDiff,
+                     Integer durationMin, String cabin, int passengers, BigDecimal fare, String currency,
+                     Instant departureAt, Instant expiresAt, Map<String, Integer> seats) {
+            this(id, flightKey, kind, flightId, airline, flightNums, route, date, depTime, arrTime, dayDiff,
+                    durationMin, cabin, passengers, fare, currency, departureAt, expiresAt, seats,
+                    arrivalFromDuration(departureAt, durationMin));
+        }
+    }
 
     record VirtualFlight(String id, String offerId, boolean virtual, String route, String date, String airline,
                          String flightNums, String depLocal, String depTime, String arrTime, int dayDiff,

@@ -22,16 +22,19 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import com.alliswell.booking.BookingState.Hold;
+import com.alliswell.booking.BookingState.Leg;
 import com.alliswell.booking.BookingState.Quote;
 import com.alliswell.booking.BookingState.Receipt;
 import com.alliswell.booking.BookingState.Status;
 import com.alliswell.booking.BookingState.Ticket;
 import com.alliswell.flights.FlightOfferCatalog;
 import com.alliswell.traffic.ReservationEvents;
+import com.alliswell.traffic.TrafficPolicy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -40,24 +43,32 @@ class ReservationService {
 
     private static final Pattern FLIGHT_KEY = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,79}");
     private static final Pattern SEAT = Pattern.compile("[1-9][0-9]?[A-F]");
+    private static final Pattern ROUTE = Pattern.compile("([A-Z]{3})\\s*→\\s*([A-Z]{3})");
     private static final long REQUEST_WINDOW_MS = 60_000L;
 
     private final BookingStorage storage;
     private final BookingProperties properties;
     private final ReservationEvents events;
     private final Clock clock;
+    private final TrafficPolicy traffic;
 
     @Autowired
-    ReservationService(BookingStorage storage, BookingProperties properties, ReservationEvents events) {
-        this(storage, properties, events, Clock.systemUTC());
+    ReservationService(BookingStorage storage, BookingProperties properties, ReservationEvents events, TrafficPolicy traffic) {
+        this(storage, properties, events, Clock.systemUTC(), traffic);
     }
 
     ReservationService(BookingStorage storage, BookingProperties properties,
                        ReservationEvents events, Clock clock) {
+        this(storage, properties, events, clock, null);
+    }
+
+    ReservationService(BookingStorage storage, BookingProperties properties,
+                       ReservationEvents events, Clock clock, TrafficPolicy traffic) {
         this.storage = storage;
         this.properties = properties;
         this.events = events;
         this.clock = clock;
+        this.traffic = traffic;
     }
 
     QueueView join() {
@@ -65,7 +76,7 @@ class ReservationService {
     }
 
     QueueView join(String owner) {
-        return update("QUEUE_JOIN", owner, null, false, (state, token, ticket, now) -> {
+        return update("QUEUE_JOIN", owner, null, false, (state, token, ticket, now, signals) -> {
             if (owner != null) {
                 for (var entry : state.tickets().entrySet()) {
                     Ticket existing = entry.getValue();
@@ -83,9 +94,10 @@ class ReservationService {
             }
             String queueToken = UUID.randomUUID().toString();
             Ticket waiting = new Ticket(UUID.randomUUID().toString(), owner, WAITING,
-                    now + properties.queueTtl().toMillis(), 0, 0);
+                    now + properties.queueTtl().toMillis(), 0, 0, 0, 0);
             state.tickets().put(queueToken, waiting);
-            admitWaiting(state, managed(owner), now);
+            signals.add(new Signal(waiting.sessionId(), "QUEUE_ENQUEUED", "WAITING"));
+            admitWaiting(state, managed(owner), now, signals);
             QueueView view = queueView(state, queueToken);
             return new Action<>(view, waiting.sessionId(), view.state().name());
         });
@@ -96,54 +108,110 @@ class ReservationService {
     }
 
     QueueView status(String owner, String queueToken) {
-        return withTicket("QUEUE_STATUS", owner, queueToken, (state, token, ticket, now) -> {
+        return withTicket("QUEUE_STATUS", owner, queueToken, (state, token, ticket, now, signals) -> {
             QueueView view = queueView(state, token);
             return new Action<>(view, ticket.sessionId(), view.state().name());
         });
     }
 
     HoldView hold(String queueToken, String flightKey, List<String> seats) {
-        return withTicket("SEAT_HOLD", null, queueToken, (state, token, ticket, now) -> {
+        return withTicket("SEAT_HOLD", null, queueToken, (state, token, ticket, now, signals) -> {
             requireAdmission(ticket);
             String flight = normalizeFlight(flightKey);
             List<String> requested = normalizeSeats(seats);
-            Hold hold = createHold(state, ticket, flight, requested, null, now);
+            Hold hold = createHold(state, ticket, List.of(new Leg(flight, requested, null)), now, signals);
             return new Action<>(holdView(hold), ticket.sessionId(), "HELD");
         });
     }
 
     HoldPriceView hold(String owner, String queueToken, String offerId,
                        List<String> seats, Supplier<FlightOfferCatalog.Offer> loadOffer) {
-        return withTicket("SEAT_HOLD", owner, queueToken, (state, token, ticket, now) -> {
+        return holdManaged(owner, queueToken, List.of(new HoldSelection(offerId, seats)), id -> loadOffer.get());
+    }
+
+    HoldPriceView holdRoundTrip(String owner, String queueToken, List<HoldSelection> legs,
+                              Function<String, FlightOfferCatalog.Offer> loadOffer) {
+        if (legs == null || legs.size() != 2) {
+            throw new ReservationException(BAD_REQUEST, "INVALID_REQUEST", "왕복 여정에는 가는편과 오는편이 필요해요.");
+        }
+        return holdManaged(owner, queueToken, legs, loadOffer);
+    }
+
+    private HoldPriceView holdManaged(String owner, String queueToken, List<HoldSelection> selections,
+                                     Function<String, FlightOfferCatalog.Offer> loadOffer) {
+        return withTicket("SEAT_HOLD", owner, queueToken, (state, token, ticket, now, signals) -> {
             requireAdmission(ticket);
-            List<String> requested = normalizeSeats(seats);
+            List<HoldSelection> requested = new ArrayList<>();
+            for (HoldSelection selection : selections) {
+                if (selection == null || selection.offerId() == null || selection.offerId().isBlank()) {
+                    throw new ReservationException(BAD_REQUEST, "INVALID_REQUEST", "조회 항공편을 선택해 주세요.");
+                }
+                requested.add(new HoldSelection(selection.offerId(), normalizeSeats(selection.seats())));
+            }
             Hold existing = currentHold(state, ticket);
             if (existing != null) {
-                if (existing.quote().offerId().equals(offerId) && existing.seats().equals(requested)) {
+                List<HoldSelection> saved = existing.inventoryLegs().stream()
+                        .map(leg -> new HoldSelection(leg.quote().offerId(), leg.seats())).toList();
+                if (saved.equals(requested)) {
                     return new Action<>(holdPriceView(existing), ticket.sessionId(), "HELD");
                 }
                 throw new ReservationException(CONFLICT, "HOLD_EXISTS", "기존 좌석 선점을 먼저 해제해 주세요.");
             }
-            var offer = loadOffer.get();
-            requireFutureFlight(offer, now);
-            if (requested.size() != offer.passengers() || !offer.seats().keySet().containsAll(requested)) {
-                throw new ReservationException(BAD_REQUEST, "INVALID_SEATS", "인원수와 선택 가능한 좌석 번호를 확인해 주세요.");
+            List<FlightOfferCatalog.Offer> offers = new ArrayList<>();
+            List<Leg> reserved = new ArrayList<>();
+            for (HoldSelection selection : requested) {
+                var offer = loadOffer.apply(selection.offerId());
+                requireFutureFlight(offer, now);
+                if (!selection.offerId().equals(offer.id())) {
+                    throw new ReservationException(BAD_REQUEST, "INVALID_REQUEST", "조회 항공편 식별자를 확인해 주세요.");
+                }
+                List<String> seats = selection.seats();
+                if (seats.size() != offer.passengers() || !offer.seats().keySet().containsAll(seats)) {
+                    throw new ReservationException(BAD_REQUEST, "INVALID_SEATS", "인원수와 선택 가능한 좌석 번호를 확인해 주세요.");
+                }
+                BigDecimal seatFee = seats.stream()
+                        .map(seat -> BigDecimal.valueOf(offer.seats().get(seat)))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
+                Quote quote = new Quote(offer.id(), offer.kind(), offer.flightId(), offer.airline(),
+                        offer.flightNums(), offer.route(), offer.date(), offer.depTime(), offer.arrTime(),
+                        offer.dayDiff(), offer.durationMin(), offer.cabin(), offer.passengers(), offer.fare(),
+                        seatFee, offer.currency(), offer.departureAt().toEpochMilli(),
+                        offer.arrivalAt() == null ? null : offer.arrivalAt().toEpochMilli());
+                offers.add(offer);
+                reserved.add(new Leg(offer.flightKey(), seats, quote));
             }
-            BigDecimal seatFee = requested.stream()
-                    .map(seat -> BigDecimal.valueOf(offer.seats().get(seat)))
-                    .reduce(BigDecimal.ZERO, BigDecimal::add);
-            Quote quote = new Quote(offer.id(), offer.kind(), offer.flightId(), offer.airline(),
-                    offer.flightNums(), offer.route(), offer.date(), offer.depTime(), offer.arrTime(),
-                    offer.dayDiff(), offer.durationMin(), offer.cabin(), offer.passengers(), offer.fare(),
-                    seatFee, offer.currency(), offer.departureAt().toEpochMilli());
-            Hold hold = createHold(state, ticket, offer.flightKey(), requested, quote, now);
+            if (offers.size() == 2) {
+                validateRoundTrip(offers.get(0), offers.get(1));
+            }
+            Hold hold = createHold(state, ticket, reserved, now, signals);
             return new Action<>(holdPriceView(hold), ticket.sessionId(), "HELD");
         });
     }
 
+    private static void validateRoundTrip(FlightOfferCatalog.Offer outbound, FlightOfferCatalog.Offer inbound) {
+        var first = ROUTE.matcher(outbound.route());
+        var second = ROUTE.matcher(inbound.route());
+        if (!first.matches() || !second.matches() || first.group(1).equals(first.group(2))
+                || !first.group(1).equals(second.group(2)) || !first.group(2).equals(second.group(1))
+                || outbound.flightKey().equals(inbound.flightKey())
+                || !Objects.equals(outbound.currency(), inbound.currency())
+                || !Objects.equals(outbound.cabin(), inbound.cabin())
+                || outbound.passengers() != inbound.passengers()) {
+            throw new ReservationException(BAD_REQUEST, "INVALID_ITINERARY", "왕복 노선, 좌석 등급, 인원 및 통화를 확인해 주세요.");
+        }
+        if (outbound.arrivalAt() == null || inbound.arrivalAt() == null
+                || !outbound.arrivalAt().isAfter(outbound.departureAt())
+                || !inbound.arrivalAt().isAfter(inbound.departureAt())) {
+            throw new ReservationException(BAD_REQUEST, "SCHEDULE_UNVERIFIABLE", "도착 시각을 확인할 수 없어 왕복으로 예약할 수 없어요.");
+        }
+        if (!inbound.departureAt().isAfter(outbound.arrivalAt())) {
+            throw new ReservationException(BAD_REQUEST, "INVALID_ITINERARY", "오는편은 가는편 도착 이후에 출발해야 해요.");
+        }
+    }
+
     AvailabilityView availability(String owner, String queueToken,
                                   Supplier<FlightOfferCatalog.Offer> loadOffer) {
-        return withTicket("SEAT_AVAILABILITY", owner, queueToken, (state, token, ticket, now) -> {
+        return withTicket("SEAT_AVAILABILITY", owner, queueToken, (state, token, ticket, now, signals) -> {
             requireAdmission(ticket);
             var offer = loadOffer.get();
             requireFutureFlight(offer, now);
@@ -155,19 +223,19 @@ class ReservationService {
     }
 
     void withdraw(String owner, String queueToken) {
-        update("QUEUE_WITHDRAW", owner, queueToken, false, (state, token, ticket, now) -> {
+        update("QUEUE_WITHDRAW", owner, queueToken, false, (state, token, ticket, now, signals) -> {
             if (ticket == null || ticket.status() == COMPLETED) {
                 return new Action<>(null, null, null);
             }
             state.tickets().remove(token);
             state.holds().values().removeIf(hold -> hold.sessionId().equals(ticket.sessionId()));
-            admitWaiting(state, managed(owner), now);
+            admitWaiting(state, managed(owner), now, signals);
             return new Action<>(null, ticket.sessionId(), "WITHDRAWN");
         });
     }
 
     List<BookingView> bookings(String owner) {
-        return update("BOOKING_LIST", owner, null, false, (state, token, ticket, now) -> {
+        return update("BOOKING_LIST", owner, null, false, (state, token, ticket, now, signals) -> {
             List<BookingView> bookings = state.receipts().values().stream()
                     .filter(receipt -> owner.equals(receipt.owner()))
                     .sorted(Comparator.comparingLong(Receipt::confirmedAt).reversed()
@@ -179,7 +247,7 @@ class ReservationService {
     }
 
     BookingView cancel(String owner, String code) {
-        return update("BOOKING_CANCEL", owner, null, false, (state, token, ticket, now) -> {
+        return update("BOOKING_CANCEL", owner, null, false, (state, token, ticket, now, signals) -> {
             for (var entry : state.receipts().entrySet()) {
                 Receipt receipt = entry.getValue();
                 if (!owner.equals(receipt.owner()) || !code.equals(receipt.reservationId())) {
@@ -204,10 +272,11 @@ class ReservationService {
     }
 
     void release(String owner, String queueToken, String holdId) {
-        withTicket("SEAT_RELEASE", owner, queueToken, (state, token, ticket, now) -> {
+        withTicket("SEAT_RELEASE", owner, queueToken, (state, token, ticket, now, signals) -> {
             requireAdmission(ticket);
             requireHold(state, holdId, ticket);
             state.holds().remove(holdId);
+            state.tickets().put(token, ticket.afterRelease(now));
             return new Action<>(null, ticket.sessionId(), "RELEASED");
         });
     }
@@ -221,7 +290,7 @@ class ReservationService {
     }
 
     private Receipt confirmReceipt(String owner, String queueToken, String holdId) {
-        return withTicket("BOOKING_CONFIRM", owner, queueToken, (state, token, ticket, now) -> {
+        return withTicket("BOOKING_CONFIRM", owner, queueToken, (state, token, ticket, now, signals) -> {
             Receipt existing = state.receipts().get(holdId);
             if (existing != null && existing.sessionId().equals(ticket.sessionId())) {
                 return new Action<>(existing, ticket.sessionId(), "ALREADY_CONFIRMED");
@@ -235,11 +304,11 @@ class ReservationService {
                 throw new ReservationException(CONFLICT, "BOOKING_LIMIT", "모의 예약 저장 한도에 도달했어요.");
             }
             Receipt receipt = new Receipt(UUID.randomUUID().toString(), ticket.sessionId(),
-                    hold.flightKey(), hold.seats(), now, owner, hold.quote(), null);
+                    hold.flightKey(), hold.seats(), now, owner, hold.quote(), null, hold.inventoryLegs());
             state.receipts().put(holdId, receipt);
             state.holds().remove(holdId);
             state.tickets().put(token, ticket.withStatus(COMPLETED, now + properties.receiptTtl().toMillis()));
-            admitWaiting(state, managed(owner), now);
+            admitWaiting(state, managed(owner), now, signals);
             return new Action<>(receipt, ticket.sessionId(), "CONFIRMED");
         });
     }
@@ -254,7 +323,7 @@ class ReservationService {
             long now = clock.millis();
             List<Signal> signals = new ArrayList<>();
             expire(state, signals, now);
-            admitWaiting(state, managed(owner), now);
+            admitWaiting(state, managed(owner), now, signals);
 
             Ticket ticket = state.tickets().get(queueToken);
             if (ticket != null && !Objects.equals(ticket.owner(), owner)) {
@@ -268,20 +337,20 @@ class ReservationService {
                     }
                     ticket = countRequest(state, queueToken, ticket, now);
                 }
-                Action<T> performed = operation.run(state, queueToken, ticket, now);
+                Action<T> performed = operation.run(state, queueToken, ticket, now, signals);
                 if (performed.sessionId() != null) {
                     signals.add(new Signal(performed.sessionId(), action, performed.outcome()));
                 }
-                return new Result<>(performed.value(), null, signals);
+                return new Result<>(performed.value(), null, signals, Instant.ofEpochMilli(now));
             } catch (ReservationException exception) {
                 if (ticket != null) {
                     signals.add(new Signal(ticket.sessionId(), action, exception.code()));
                 }
-                return new Result<>(null, exception, signals);
+                return new Result<>(null, exception, signals, Instant.ofEpochMilli(now));
             }
         });
         for (Signal signal : result.signals()) {
-            events.record(signal.sessionId(), signal.action(), signal.outcome());
+            events.record(signal.sessionId(), signal.action(), signal.outcome(), result.timestamp(), signal.score());
         }
         if (result.failure() != null) {
             throw result.failure();
@@ -309,7 +378,7 @@ class ReservationService {
         });
     }
 
-    private void admitWaiting(BookingState state, boolean managed, long now) {
+    private void admitWaiting(BookingState state, boolean managed, long now, List<Signal> signals) {
         int active = (int) state.tickets().values().stream()
                 .filter(ticket -> managed(ticket.owner()) == managed && ticket.status() == ADMITTED)
                 .count();
@@ -320,6 +389,7 @@ class ReservationService {
             Ticket ticket = entry.getValue();
             if (managed(ticket.owner()) == managed && ticket.status() == WAITING) {
                 entry.setValue(ticket.withStatus(ADMITTED, now + properties.admissionTtl().toMillis()));
+                signals.add(new Signal(ticket.sessionId(), "QUEUE_ADMIT", "ADMITTED"));
                 active++;
             }
         }
@@ -339,7 +409,7 @@ class ReservationService {
                 }
             }
         }
-        return new QueueView(token, ticket.status(), position, Instant.ofEpochMilli(ticket.expiresAt()));
+        return new QueueView(token, ticket.status(), position, Instant.ofEpochMilli(ticket.expiresAt()), ticket.sessionId());
     }
 
     private static void requireAdmission(Ticket ticket) {
@@ -354,25 +424,38 @@ class ReservationService {
         }
     }
 
-    private Hold createHold(BookingState state, Ticket ticket, String flight,
-                            List<String> requested, Quote quote, long now) {
+    private Hold createHold(BookingState state, Ticket ticket, List<Leg> legs, long now, List<Signal> signals) {
         Hold current = currentHold(state, ticket);
         if (current != null) {
-            if (current.flightKey().equals(flight) && current.seats().equals(requested)
-                    && Objects.equals(current.quote(), quote)) {
+            if (current.inventoryLegs().equals(legs)) {
                 return current;
             }
             throw new ReservationException(CONFLICT, "HOLD_EXISTS", "기존 좌석 선점을 먼저 해제해 주세요.");
         }
-        TreeSet<String> occupied = occupiedSeats(state, flight, managed(ticket.owner()), ticket.sessionId());
-        if (requested.stream().anyMatch(occupied::contains)) {
-            throw new ReservationException(CONFLICT, "SEAT_UNAVAILABLE", "선택한 좌석을 이용할 수 없어요.");
-        }
         long expiresAt = Math.min(ticket.expiresAt(), now + properties.holdTtl().toMillis());
-        if (quote != null) {
-            expiresAt = Math.min(expiresAt, quote.departureAt());
+        for (Leg leg : legs) {
+            TreeSet<String> occupied = occupiedSeats(state, leg.flightKey(), managed(ticket.owner()), ticket.sessionId());
+            if (leg.seats().stream().anyMatch(occupied::contains)) {
+                throw new ReservationException(CONFLICT, "SEAT_UNAVAILABLE", "선택한 좌석을 이용할 수 없어요.");
+            }
+            if (leg.quote() != null) {
+                expiresAt = Math.min(expiresAt, leg.quote().departureAt());
+            }
         }
-        Hold hold = new Hold(UUID.randomUUID().toString(), ticket.sessionId(), flight, requested, expiresAt, quote);
+        if (traffic != null) {
+            TrafficPolicy.Decision decision = traffic.evaluate(
+                    ticket.sessionId(), ticket.hasRepeatedReleases(now), Instant.ofEpochMilli(now));
+            if (decision != null) {
+                signals.add(new Signal(ticket.sessionId(), "AI_DECISION", decision.outcome(), decision.score()));
+                if (decision.restrict()) {
+                    throw new ReservationException(TOO_MANY_REQUESTS, "AI_HOLD_RESTRICTED",
+                            "좌석 선점·해제가 반복되어 잠시 후 다시 좌석을 선점할 수 있어요.");
+                }
+            }
+        }
+        Leg first = legs.get(0);
+        Hold hold = new Hold(UUID.randomUUID().toString(), ticket.sessionId(), first.flightKey(), first.seats(),
+                expiresAt, first.quote(), legs);
         state.holds().put(hold.holdId(), hold);
         return hold;
     }
@@ -387,15 +470,21 @@ class ReservationService {
     private static TreeSet<String> occupiedSeats(BookingState state, String flight, boolean managed, String sessionId) {
         TreeSet<String> occupied = new TreeSet<>();
         for (Hold hold : state.holds().values()) {
-            if (flight.equals(hold.flightKey()) && managed == (hold.quote() != null)
-                    && !sessionId.equals(hold.sessionId())) {
-                occupied.addAll(hold.seats());
+            if (managed == (hold.quote() != null) && !sessionId.equals(hold.sessionId())) {
+                for (Leg leg : hold.inventoryLegs()) {
+                    if (flight.equals(leg.flightKey())) {
+                        occupied.addAll(leg.seats());
+                    }
+                }
             }
         }
         for (Receipt receipt : state.receipts().values()) {
-            if (flight.equals(receipt.flightKey()) && managed == managed(receipt.owner())
-                    && receipt.canceledAt() == null) {
-                occupied.addAll(receipt.seats());
+            if (managed == managed(receipt.owner()) && receipt.canceledAt() == null) {
+                for (Leg leg : receipt.inventoryLegs()) {
+                    if (flight.equals(leg.flightKey())) {
+                        occupied.addAll(leg.seats());
+                    }
+                }
             }
         }
         return occupied;
@@ -445,39 +534,82 @@ class ReservationService {
 
     private static HoldPriceView holdPriceView(Hold hold) {
         Quote quote = hold.quote();
+        List<LegView> legs = legViews(hold.inventoryLegs());
         return new HoldPriceView(hold.holdId(), Instant.ofEpochMilli(hold.expiresAt()),
-                quote.total(), quote.seatFee(), quote.fare(), quote.currency());
+                sum(legs, LegView::total), sum(legs, LegView::seatFee), sum(legs, LegView::fare), quote.currency(), legs);
     }
 
     private static BookingView bookingView(Receipt receipt, long now) {
         Quote quote = receipt.quote();
         Long canceledAt = receipt.canceledAt();
+        List<LegView> legs = legViews(receipt.inventoryLegs());
         return new BookingView(receipt.reservationId(), canceledAt == null ? "confirmed" : "canceled",
                 Instant.ofEpochMilli(receipt.confirmedAt()), canceledAt == null ? null : Instant.ofEpochMilli(canceledAt),
                 quote.kind(), quote.flightId(), quote.airline(), quote.flightNums(), quote.route(), quote.date(),
                 quote.depTime(), quote.arrTime(), quote.dayDiff(), quote.durationMin(), quote.cabin(),
-                quote.passengers(), receipt.seats(), quote.fare(), quote.seatFee(), quote.total(), quote.currency(),
-                canceledAt == null && quote.departureAt() > now);
+                quote.passengers(), receipt.seats(), sum(legs, LegView::fare), sum(legs, LegView::seatFee),
+                sum(legs, LegView::total), quote.currency(), canceledAt == null && quote.departureAt() > now, legs);
     }
 
-    public record QueueView(String token, Status state, int position, Instant expiresAt) {}
+    private static List<LegView> legViews(List<Leg> legs) {
+        return legs.stream().map(leg -> {
+            Quote quote = leg.quote();
+            return new LegView(quote.offerId(), quote.kind(), quote.flightId(), quote.route(), quote.date(),
+                    quote.depTime(), quote.arrTime(), quote.dayDiff(), quote.durationMin(), quote.airline(),
+                    quote.flightNums(), quote.cabin(), quote.passengers(), leg.seats(), quote.fare(),
+                    quote.seatFee(), quote.total(), quote.currency(), Instant.ofEpochMilli(quote.departureAt()),
+                    quote.arrivalAt() == null ? null : Instant.ofEpochMilli(quote.arrivalAt()));
+        }).toList();
+    }
+
+    private static BigDecimal sum(List<LegView> legs, Function<LegView, BigDecimal> amount) {
+        return legs.stream().map(amount).reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    public record QueueView(String token, Status state, int position, Instant expiresAt, String sessionId) {}
     public record HoldView(String holdId, String flightKey, List<String> seats, Instant expiresAt) {}
     public record ReceiptView(String reservationId, String flightKey, List<String> seats, Instant confirmedAt) {}
     public record AvailabilityView(List<String> occupiedSeats, Map<String, Integer> seatFees) {}
+    public record HoldSelection(String offerId, List<String> seats) {}
     public record HoldPriceView(String holdId, Instant expiresAt, BigDecimal total,
-                                BigDecimal seatFee, BigDecimal fare, String currency) {}
+                                BigDecimal seatFee, BigDecimal fare, String currency, List<LegView> legs) {
+        public HoldPriceView(String holdId, Instant expiresAt, BigDecimal total,
+                             BigDecimal seatFee, BigDecimal fare, String currency) {
+            this(holdId, expiresAt, total, seatFee, fare, currency, List.of());
+        }
+    }
+    public record LegView(String offerId, String kind, String flightId, String route, String date,
+                          String depTime, String arrTime, int dayDiff, Integer durationMin, String airline,
+                          String flightNums, String cabin, int passengers, List<String> seats,
+                          BigDecimal fare, BigDecimal seatFee, BigDecimal total, String currency,
+                          Instant departureAt, Instant arrivalAt) {}
     public record BookingView(String code, String status, Instant bookedAt, Instant canceledAt,
                               String kind, String flightId, String airline, String flightNums, String route,
                               String date, String depTime, String arrTime, int dayDiff, Integer durationMin,
                               String cabin, int passengers, List<String> seats, BigDecimal fare,
-                              BigDecimal seatFee, BigDecimal total, String currency, boolean canCancel) {}
+                              BigDecimal seatFee, BigDecimal total, String currency, boolean canCancel,
+                              List<LegView> legs) {
+        public BookingView(String code, String status, Instant bookedAt, Instant canceledAt,
+                           String kind, String flightId, String airline, String flightNums, String route,
+                           String date, String depTime, String arrTime, int dayDiff, Integer durationMin,
+                           String cabin, int passengers, List<String> seats, BigDecimal fare,
+                           BigDecimal seatFee, BigDecimal total, String currency, boolean canCancel) {
+            this(code, status, bookedAt, canceledAt, kind, flightId, airline, flightNums, route, date,
+                    depTime, arrTime, dayDiff, durationMin, cabin, passengers, seats, fare, seatFee,
+                    total, currency, canCancel, List.of());
+        }
+    }
 
     private record Action<T>(T value, String sessionId, String outcome) {}
-    private record Signal(String sessionId, String action, String outcome) {}
-    private record Result<T>(T value, ReservationException failure, List<Signal> signals) {}
+    private record Signal(String sessionId, String action, String outcome, Double score) {
+        Signal(String sessionId, String action, String outcome) {
+            this(sessionId, action, outcome, null);
+        }
+    }
+    private record Result<T>(T value, ReservationException failure, List<Signal> signals, Instant timestamp) {}
 
     @FunctionalInterface
     private interface Operation<T> {
-        Action<T> run(BookingState state, String token, Ticket ticket, long now);
+        Action<T> run(BookingState state, String token, Ticket ticket, long now, List<Signal> signals);
     }
 }

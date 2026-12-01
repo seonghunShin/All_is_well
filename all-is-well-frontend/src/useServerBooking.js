@@ -24,7 +24,14 @@ function leaveQueue(session) {
   return session.leaving;
 }
 
-export function useServerBooking(offerId, onBooked, onClose) {
+function loadAvailability(offerIds, token, signal) {
+  return Promise.all(offerIds.map((offerId) => requestJson(
+    `${bookingsPath}/availability?offerId=${encodeURIComponent(offerId)}`,
+    { token, signal },
+  )));
+}
+
+export function useServerBooking(offerIds, onBooked, onClose) {
   const sessionRef = useRef(null);
   const busyRef = useRef(false);
   const [attempt, setAttempt] = useState(0);
@@ -32,7 +39,7 @@ export function useServerBooking(offerId, onBooked, onClose) {
   const [availability, setAvailability] = useState(null);
   const [hold, setHold] = useState(null);
   const [done, setDone] = useState(null);
-  const [error, setError] = useState('');
+  const [failure, setFailure] = useState(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -51,16 +58,14 @@ export function useServerBooking(offerId, onBooked, onClose) {
           try {
             await update(await requestJson(queuePath, { token: state.token, signal: controller.signal }));
           } catch (err) {
-            if (!session.stopped) setError(err.message);
+            if (!session.stopped) setFailure(err);
           }
         }, 1200);
       } else if (state.state === 'ADMITTED') {
-        const seats = await requestJson(`${bookingsPath}/availability?offerId=${encodeURIComponent(offerId)}`, {
-          token: state.token, signal: controller.signal,
-        });
+        const seats = await loadAvailability(offerIds, state.token, controller.signal);
         if (!session.stopped) setAvailability(seats);
       } else {
-        setError('예약을 시작하려면 대기열에 다시 입장해 주세요.');
+        setFailure(new Error('입장 시간이 만료됐어요. 대기열에 다시 입장해 주세요.'));
       }
     };
 
@@ -70,7 +75,7 @@ export function useServerBooking(offerId, onBooked, onClose) {
       try {
         await update(await session.joined);
       } catch (err) {
-        if (!session.stopped) setError(err.message);
+        if (!session.stopped) setFailure(err);
       }
     }, 0);
     return () => {
@@ -78,7 +83,7 @@ export function useServerBooking(offerId, onBooked, onClose) {
       controller.abort();
       void leaveQueue(session).catch(() => {});
     };
-  }, [offerId, attempt]);
+  }, [offerIds, attempt]);
 
   useEffect(() => {
     if (!hold) return undefined;
@@ -90,11 +95,11 @@ export function useServerBooking(offerId, onBooked, onClose) {
     if (busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
-    setError('');
+    setFailure(null);
     try {
       await action();
     } catch (err) {
-      setError(err.message);
+      setFailure(err);
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -102,14 +107,15 @@ export function useServerBooking(offerId, onBooked, onClose) {
   };
 
   const refreshAvailability = async () => {
-    const data = await requestJson(`${bookingsPath}/availability?offerId=${encodeURIComponent(offerId)}`, { token: queue.token });
+    const data = await loadAvailability(offerIds, queue.token);
     setAvailability(data);
   };
 
-  const holdSeats = (seats) => run(async () => {
+  const holdSeats = (selections) => run(async () => {
+    const legs = offerIds.map((offerId, index) => ({ offerId, seats: selections[index] }));
     try {
       const response = await requestJson(`${bookingsPath}/holds`, {
-        method: 'POST', token: queue.token, body: { offerId, seats },
+        method: 'POST', token: queue.token, body: legs.length === 1 ? legs[0] : { legs },
       });
       setNow(Date.now());
       setHold(response);
@@ -139,7 +145,10 @@ export function useServerBooking(offerId, onBooked, onClose) {
   });
 
   return {
-    queue, availability, hold, done, error, busy, holdSeconds: hold ? Math.max(0, Math.ceil((Date.parse(hold.expiresAt) - now) / 1000)) : 0,
+    queue, availability, hold, done, error: failure?.message ?? '', errorStatus: failure?.status,
+    searchRequired: ['OFFER_EXPIRED', 'INVALID_ITINERARY', 'SCHEDULE_UNVERIFIABLE'].includes(failure?.code)
+      || (failure?.status === 410 && !hold),
+    busy, holdSeconds: hold ? Math.max(0, Math.ceil((Date.parse(hold.expiresAt) - now) / 1000)) : 0,
     holdSeats, confirm, changeSeats,
     restart: () => run(async () => {
       await leaveQueue(sessionRef.current);

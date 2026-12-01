@@ -68,8 +68,14 @@ class BookingController {
     ResponseEntity<ReservationService.HoldPriceView> hold(
             HttpServletRequest request, @RequestHeader(name = TOKEN_HEADER, required = false) String token,
             @RequestBody HoldRequest payload) {
-        var hold = reservations.hold(owner(request), token, payload.offerId(), payload.seats(),
-                () -> requireOffer(payload.offerId()));
+        String account = owner(request);
+        if (payload == null || (payload.legs() != null && (payload.offerId() != null || payload.seats() != null))) {
+            throw new ReservationException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "편도 또는 왕복 요청 형식을 선택해 주세요.");
+        }
+        var hold = payload.legs() == null
+                ? reservations.hold(account, token, payload.offerId(), payload.seats(),
+                        () -> requireOffer(payload.offerId()))
+                : reservations.holdRoundTrip(account, token, payload.legs(), this::requireOffer);
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore()).body(hold);
     }
 
@@ -145,6 +151,10 @@ class BookingController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(body);
     }
 
-    record HoldRequest(String offerId, List<String> seats) {}
+    record HoldRequest(String offerId, List<String> seats, List<ReservationService.HoldSelection> legs) {
+        HoldRequest(String offerId, List<String> seats) {
+            this(offerId, seats, null);
+        }
+    }
     record BookingList(List<ReservationService.BookingView> bookings) {}
 }
