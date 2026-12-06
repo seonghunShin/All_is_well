@@ -89,14 +89,6 @@ class FlightController {
         }
     }
 
-    @PostMapping("/flights/virtual")
-    Map<String, Object> virtualFlights(@RequestBody(required = false) JsonNode request, HttpServletRequest httpRequest) {
-        checkRate(httpRequest.getRemoteAddr());
-        Search search = canonicalSearch(request);
-        return Map.of("flights", catalog.virtualFlights(search.origin(), search.destination(),
-                search.date(), search.cabin(), search.adults()));
-    }
-
     private Search canonicalSearch(JsonNode request) {
         JsonNode body = object(request);
         String origin = text(body, "origin", "").toUpperCase(Locale.ROOT);

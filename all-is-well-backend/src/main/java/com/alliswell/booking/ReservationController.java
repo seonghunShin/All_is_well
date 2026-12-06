@@ -61,9 +61,8 @@ class ReservationController {
     }
 
     @PostMapping("/holds/{holdId}/confirm")
-    ReservationService.ReceiptView confirm(@RequestHeader(name = TOKEN_HEADER, required = false) String token,
-                                           @PathVariable String holdId) {
-        return reservations.confirm(token, holdId);
+    void confirm() {
+        throw ReservationException.paymentRequired();
     }
 
     @ExceptionHandler(ReservationException.class)

@@ -7,9 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
-import java.time.DayOfWeek;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -63,18 +61,6 @@ public class FlightOfferCatalog {
             Map.entry("DOH", "Asia/Qatar"), Map.entry("SYD", "Australia/Sydney"),
             Map.entry("MEL", "Australia/Melbourne"), Map.entry("BNE", "Australia/Brisbane"),
             Map.entry("AKL", "Pacific/Auckland"));
-    private static final List<SyntheticAirline> AIRLINES = List.of(
-            new SyntheticAirline("연습항공 (가상)", "PR", 0.70, 6),
-            new SyntheticAirline("데모에어 (가상)", "DM", 0.78, 8),
-            new SyntheticAirline("샘플스카이 (가상)", "SS", 0.90, 10),
-            new SyntheticAirline("올웰항공 (가상)", "AW", 1.0, 12),
-            new SyntheticAirline("테스트제트 (가상)", "TJ", 1.15, 14),
-            new SyntheticAirline("베타에어 (가상)", "BT", 1.35, 17),
-            new SyntheticAirline("프리미엄웨이 (가상)", "PW", 1.65, 19),
-            new SyntheticAirline("로열데모 (가상)", "RD", 2.0, 21));
-    private static final Map<String, Double> CABIN_MULTIPLIERS = Map.of(
-            "economy", 1.0, "premium_economy", 1.6, "business", 2.8, "first", 4.5);
-
     private final Clock clock;
     private final Map<String, Offer> active = new LinkedHashMap<>();
 
@@ -106,40 +92,6 @@ public class FlightOfferCatalog {
                 }
             }
         }
-    }
-
-    List<VirtualFlight> virtualFlights(String origin, String destination,
-                                       LocalDate date, String cabin, int passengers) {
-        DemoRandom random = new DemoRandom(origin + "-" + destination + "-" + date);
-        int baseDuration = 60 + random.below(240);
-        long baseFare = 50_000L + baseDuration * 600L + random.below(10) * 5_000L;
-        List<VirtualFlight> results = new ArrayList<>();
-        for (int index = 0; index < AIRLINES.size(); index++) {
-            SyntheticAirline carrier = AIRLINES.get(index);
-            LocalDateTime departure = date.atTime(carrier.hour(), random.below(4) * 15);
-            int duration = baseDuration + random.below(5) * 5;
-            LocalDateTime arrival = departure.plusMinutes(duration);
-            double variation = 0.85 + random.next() * 0.30;
-            double estimate = baseFare * carrier.multiplier() * timeFactor(carrier.hour())
-                    * dateFactor(date) * CABIN_MULTIPLIERS.get(cabin) * variation;
-            long price = Math.max(30_000L, Math.round(estimate / 1000) * 1000);
-            String flightNumber = carrier.code() + (100 + random.below(800));
-            Instant departureAt = departure.atZone(FlightLookup.SEOUL).toInstant();
-            if (!departureAt.isAfter(clock.instant())) {
-                continue;
-            }
-            String flightId = "virtual-" + origin + "-" + destination + "-" + date + "-" + cabin + "-" + index;
-            String route = origin + " → " + destination;
-            BigDecimal fare = BigDecimal.valueOf(price * passengers);
-            Offer offer = new Offer(offerId(), flightId, "virtual", flightId, carrier.name(), flightNumber,
-                    route, date.toString(), departure.format(TIME), arrival.format(TIME),
-                    daysBetween(departure, arrival), duration, cabin, passengers, fare, "KRW",
-                    departureAt, offerExpiry(departureAt), layout(cabin, "KRW"), departureAt.plusSeconds(duration * 60L));
-            results.add(new VirtualFlight(flightId, register(offer), true, route, offer.date(),
-                    carrier.name(), flightNumber, departure.toString(), offer.depTime(), offer.arrTime(),
-                    offer.dayDiff(), duration, 0, List.of(), price, fare, "KRW", false));
-        }
-        return results;
     }
 
     private Offer realOffer(JsonNode itinerary, String cabin, int passengers) {
@@ -299,39 +251,6 @@ public class FlightOfferCatalog {
         return (int) ChronoUnit.DAYS.between(departure.toLocalDate(), arrival.toLocalDate());
     }
 
-    private double dateFactor(LocalDate date) {
-        long days = ChronoUnit.DAYS.between(LocalDate.now(clock), date);
-        double factor = days < 3 ? 1.45 : days < 7 ? 1.30 : days < 14 ? 1.15 : days > 60 ? 0.92 : 1;
-        return Set.of(DayOfWeek.FRIDAY, DayOfWeek.SATURDAY, DayOfWeek.SUNDAY).contains(date.getDayOfWeek())
-                ? factor * 1.1 : factor;
-    }
-
-    private static double timeFactor(int hour) {
-        return hour < 7 || hour >= 21 ? 0.88 : hour >= 17 && hour < 20 ? 1.12 : hour < 10 ? 1.08 : 1;
-    }
-
-    // Matches the seeded pseudo-random sequence of the original virtual flights.
-    private static class DemoRandom {
-        private int state = 0x811c9dc5;
-
-        DemoRandom(String seed) {
-            for (int i = 0; i < seed.length(); i++) {
-                state = (state ^ seed.charAt(i)) * 0x01000193;
-            }
-        }
-
-        double next() {
-            state += 0x6d2b79f5;
-            int value = (state ^ state >>> 15) * (state | 1);
-            value ^= value + (value ^ value >>> 7) * (value | 61);
-            return Integer.toUnsignedLong(value ^ value >>> 14) / 4294967296.0;
-        }
-
-        int below(int limit) {
-            return (int) (next() * limit);
-        }
-    }
-
     public record Offer(String id, String flightKey, String kind, String flightId, String airline,
                         String flightNums, String route, String date, String depTime, String arrTime, int dayDiff,
                         Integer durationMin, String cabin, int passengers, BigDecimal fare, String currency,
@@ -345,11 +264,4 @@ public class FlightOfferCatalog {
                     arrivalFromDuration(departureAt, durationMin));
         }
     }
-
-    record VirtualFlight(String id, String offerId, boolean virtual, String route, String date, String airline,
-                         String flightNums, String depLocal, String depTime, String arrTime, int dayDiff,
-                         int durationMin, int stops, List<String> via, long price, BigDecimal fare,
-                         String currency, boolean selfTransfer) {}
-
-    private record SyntheticAirline(String name, String code, double multiplier, int hour) {}
 }

@@ -15,6 +15,11 @@ public final class AccountSession {
         return requireAccount(session).id();
     }
 
+    public static Buyer requireBuyer(HttpSession session) {
+        Account account = requireAccount(session);
+        return new Buyer(account.id(), account.name(), account.email());
+    }
+
     static Account requireAccount(HttpSession session) {
         Account account = current(session);
         if (account != null) {
@@ -54,4 +59,6 @@ public final class AccountSession {
 
     record Account(String id, String name, String email, String role, long sessionVersion) {
     }
+
+    public record Buyer(String id, String name, String email) {}
 }

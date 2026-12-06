@@ -40,6 +40,17 @@ app:
     market: ${IGNAV_MARKET:KR}
     daily-limit: ${IGNAV_DAILY_LIMIT:100}
     cache-ttl-minutes: ${IGNAV_CACHE_TTL_MINUTES:10}
+  inicis:
+    enabled: ${INICIS_DIRECT_ENABLED:false}
+    origin: ${INICIS_ORIGIN:http://localhost:5173}
+    sign-key: ${INICIS_SIGN_KEY:}
+    test-amount: 1000
+  portone:
+    store-id: ${PORTONE_STORE_ID:}
+    channel-key: ${PORTONE_TEST_CHANNEL_KEY:}
+    api-secret: ${PORTONE_API_SECRET:}
+    origin: ${PORTONE_ORIGIN:http://localhost:5173}
+    webhook-secret: ${PORTONE_WEBHOOK_SECRET:}
 
 booking:
   store: ${BOOKING_STORE:database}

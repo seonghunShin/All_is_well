@@ -61,6 +61,10 @@ class AdminIntegrationTest {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.role").value("user"))
                 .andReturn().getRequest().getSession(false);
+        mvc.perform(post("/api/bookings/holds/sample/confirm")
+                        .servletPath("/api/bookings/holds/sample/confirm").session(member))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("PAYMENT_REQUIRED"));
         String memberId = jdbc.queryForObject("""
                 SELECT r.owner_id FROM users u JOIN account_runtime r ON r.user_id = u.id WHERE u.email = ?
                 """,

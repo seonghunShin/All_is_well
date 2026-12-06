@@ -47,6 +47,71 @@ body {
   color: #fff;
 }
 
+.portone-payment {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #bfdbfe;
+  border-radius: 12px;
+  background: #f0f9ff;
+}
+
+.portone-payment h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.portone-payment p,
+.test-payment-receipt-note {
+  margin: 0;
+  color: #475569;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.portone-payment label {
+  color: #334155;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.portone-payment input,
+.portone-payment button,
+.portone-return-notice button {
+  padding: 8px 10px;
+  border: 1px solid #93c5fd;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+}
+
+.portone-payment button,
+.portone-return-notice button {
+  background: #fff;
+  color: #075985;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.portone-payment button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.test-payment-receipt-note {
+  max-width: 430px;
+  margin-top: 4px;
+}
+
+.portone-return-notice {
+  margin: 12px auto;
+  padding: 8px 20px;
+  width: fit-content;
+  text-align: center;
+  color: #075985;
+}
+
 @media (max-width: 640px) {
   .site-header-content {
     flex-wrap: wrap;

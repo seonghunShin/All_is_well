@@ -2,6 +2,7 @@ package com.alliswell.booking;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -151,6 +152,65 @@ class RoundTripReservationTest {
     }
 
     @Test
+    void cardTestCallbackCreatesOneReceiptAndPreservesTheSeparateAuthorizationAmount() {
+        Fixture f = fixture(new JsonStorage());
+        var owner = f.service.join("owner");
+        var hold = f.hold("owner", owner.token());
+        var payment = f.service.prepareInicis("owner", owner.token(), hold.holdId(), 1000);
+        assertEquals(payment.orderId(), f.service.prepareInicis("owner", owner.token(), hold.holdId(), 1000).orderId());
+        assertCode("PAYMENT_NOT_FOUND", () -> f.service.payment("other", payment.orderId()));
+        assertCode("PAYMENT_IN_PROGRESS", () -> f.service.confirm("owner", owner.token(), hold.holdId()));
+        assertEquals(1000, f.service.claimInicis(payment.orderId()).amount());
+        assertNull(f.service.claimInicis(payment.orderId()));
+        assertCode("PAYMENT_IN_PROGRESS", () -> f.service.release("owner", owner.token(), hold.holdId()));
+
+        var confirmed = f.service.confirmInicis(payment.orderId(), "test-tid");
+        assertEquals("confirmed", confirmed.status());
+        assertEquals("inicis", confirmed.booking().paymentProvider());
+        assertEquals(1000, confirmed.booking().paymentAmount());
+        assertEquals(new BigDecimal("215000"), confirmed.booking().total());
+        assertEquals(2, confirmed.booking().legs().size());
+        assertNull(f.service.claimInicis(payment.orderId()));
+        assertEquals(confirmed.booking().code(), f.service.bookings("owner").get(0).code());
+        assertEquals(1000, f.service.cancel("owner", confirmed.booking().code()).paymentAmount());
+    }
+
+    @Test
+    void closingOrExpiringACardAttemptPreventsApprovalAndDoesNotCreateAReceipt() {
+        Fixture f = fixture();
+        var owner = f.service.join("owner");
+        var hold = f.hold("owner", owner.token());
+        var first = f.service.prepareInicis("owner", owner.token(), hold.holdId(), 1000);
+        f.service.closeInicis(first.orderId());
+        assertNull(f.service.claimInicis(first.orderId()));
+
+        f.clock.advance(Duration.ofMinutes(1));
+        var second = f.service.prepareInicis("owner", owner.token(), hold.holdId(), 1000);
+        assertEquals(first.expiresAt(), second.expiresAt());
+        f.clock.advance(Duration.ofMinutes(2));
+        assertNull(f.service.claimInicis(second.orderId()));
+        assertEquals("expired", f.service.payment("owner", second.orderId()).status());
+        assertTrue(f.service.bookings("owner").isEmpty());
+    }
+
+    @Test
+    void firstCardCheckoutSurvivesTheOriginalAdmissionDeadlineAndSlowApproval() {
+        Fixture f = fixture();
+        var owner = f.service.join("owner");
+        f.clock.advance(Duration.ofMinutes(4).plusSeconds(50));
+        var hold = f.hold("owner", owner.token());
+        assertEquals(owner.expiresAt(), hold.expiresAt());
+
+        var payment = f.service.prepareInicis("owner", owner.token(), hold.holdId(), 1000);
+        assertEquals(f.clock.instant().plus(Duration.ofMinutes(3)), payment.expiresAt());
+        f.clock.advance(Duration.ofMinutes(3).minusSeconds(1));
+        assertEquals(1000, f.service.claimInicis(payment.orderId()).amount());
+        f.clock.advance(Duration.ofSeconds(5));
+        assertEquals("confirmed", f.service.confirmInicis(payment.orderId(), "test-tid").status());
+        assertEquals(1, f.service.bookings("owner").size());
+    }
+
+    @Test
     void legacySingleLegSnapshotsDeserializeAndRemainBookableAndCancelable() throws Exception {
         var jsonStorage = new JsonStorage();
         Fixture f = fixture(jsonStorage);
@@ -203,7 +263,7 @@ class RoundTripReservationTest {
     }
 
     private static Offer offer(String id, String route, Instant departure, String fare) {
-        return new Offer(id, "flight-" + id, "virtual", id, "연습항공", "PR101", route,
+        return new Offer(id, "flight-" + id, "real", id, "연습항공", "PR101", route,
                 "2026-12-01", "09:00", "10:00", 0, 60, "economy", 1, new BigDecimal(fare),
                 "KRW", departure, departure, Map.of("13A", 15000, "13B", 0));
     }
@@ -265,9 +325,11 @@ class RoundTripReservationTest {
 
         void removeNewFields() throws Exception {
             ObjectNode root = (ObjectNode) json.readTree(snapshot);
+            root.remove("payments");
             for (String collection : List.of("holds", "receipts")) {
                 for (var value : root.path(collection)) {
                     ((ObjectNode) value).remove("legs");
+                    ((ObjectNode) value).remove("payment");
                     ((ObjectNode) value.path("quote")).remove("arrivalAt");
                 }
             }

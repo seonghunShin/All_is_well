@@ -1,10 +1,10 @@
 # All is well 예약 백엔드
 
-Java 17과 Spring Boot 3.5로 구현한 캡스톤 프로젝트의 로컬 백엔드입니다. 바로 옆 `all-is-well-frontend`는 팀원 React 화면을 바탕으로 회원가입, 로그인, 대기열, 가상 좌석 선점, 모의 결제, 예약 내역, 취소를 Spring Boot에 연결한 버전입니다.
+Java 17과 Spring Boot 3.5로 구현한 캡스톤 프로젝트의 로컬 백엔드입니다. 바로 옆 `all-is-well-frontend`는 팀원 React 화면을 바탕으로 계정, 대기열, 가상 좌석 선점, KG이니시스 카드 테스트 결제 및 예약 조회·취소를 연결한 버전입니다.
 
 ## 팀원 React와 실행
 
-백엔드 폴더의 PowerShell에서 다음 명령을 실행합니다. 실제 항공편을 검색할 때 첫 두 줄로 본인의 Ignav 키를 입력합니다. 가상 항공편 검색과 모의 예약은 세 번째 줄만 실행해도 체험할 수 있습니다.
+백엔드 폴더의 PowerShell에서 다음 명령을 실행합니다. 항공편 검색에 사용할 Ignav 키를 첫 두 줄로 설정합니다. 백엔드의 로컬 `.env`에 키를 이미 넣었다면 실행 명령만 사용합니다. 항공편을 선택해 예약을 확정하려면 [PortOne KG이니시스 카드 테스트 결제 설정](#portone-kg이니시스-카드-테스트-결제)을 완료합니다.
 
 ```powershell
 $key = Read-Host 'Ignav API 키' -AsSecureString
@@ -35,9 +35,8 @@ python scripts/import-teammate-db.py "C:/Users/USER/Downloads/1201/all-is-well-t
 |---|---|
 | 항공편 검색 | `POST /api/flights/search`로 Ignav 편도 운임을 조회합니다. 왕복은 가는 편을 선택한 뒤 반대 방향을 오는 날로 조회합니다. 같은 검색 조건의 결과를 캐시합니다. |
 | 판매처 링크 조회 | React → `POST /api/flights/booking-links` → Ignav 링크 조회. |
-| 가상 항공편 검색 | `POST /api/flights/virtual`에서 연습용 항공편과 인원 기준 운임을 계산합니다. |
 | 회원가입·로그인 | `/api/auth/signup`, `/api/auth/login`, `/api/auth/me`, `/api/auth/logout`과 서버 세션 사용. |
-| 좌석 선택·모의 예약 | 입장 순번과 서버의 좌석 상태를 표시하고, 선점 이후 모의 결제 금액을 확인합니다. |
+| 좌석 선택·예약 | 입장 순번과 좌석 선점 상태를 표시합니다. 카드 테스트 결제 승인 뒤 서버가 예약을 확정합니다. |
 | 내 예약과 취소 | 로그인 계정의 예약을 조회합니다. 출발 전 취소 시 서버에서 좌석을 해제합니다. |
 
 ## 관리자 계정
@@ -48,7 +47,7 @@ python scripts/import-teammate-db.py "C:/Users/USER/Downloads/1201/all-is-well-t
 
 ## 계정 기반 예약
 
-화면에서 회원가입 → 항공편 검색 → 대기열 입장 → 좌석 선택과 선점 → 모의 결제 → 내 예약 또는 취소로 진행합니다. 왕복을 선택하면 가는 편과 오는 편의 좌석을 차례로 고릅니다. 서버는 두 구간을 함께 선점하고, 하나의 모의 결제로 확정하거나 취소합니다. 실제 조회 운임을 사용한 경우에도 좌석과 결제는 연습용입니다. 판매처 링크로 외부 구매 화면을 열 수 있습니다.
+화면에서 회원가입 → Ignav 항공편 검색 → 대기열 입장 → 좌석 선점 → PortOne의 KG이니시스 카드 테스트 결제 → 내 예약 또는 취소로 진행합니다. 왕복을 선택하면 서버는 두 구간을 함께 선점하고, 한 번의 결제 승인으로 확정합니다. 검색 운임은 여정에 표시하며 카드 테스트 금액은 편도와 왕복 모두 1,000원입니다. 좌석과 예약 내역은 프로젝트의 실습 데이터입니다.
 
 | 요청 | 동작 |
 |---|---|
@@ -58,15 +57,39 @@ python scripts/import-teammate-db.py "C:/Users/USER/Downloads/1201/all-is-well-t
 | `GET /api/bookings/availability?offerId=…` | 선택 불가 좌석과 좌석별 추가 금액을 조회합니다. |
 | `POST /api/bookings/holds` | 편도는 `{offerId,seats}`, 왕복은 `{legs:[{offerId,seats},{offerId,seats}]}`로 요청합니다. 서버는 구간별 유효성을 확인하고 최종 금액을 계산합니다. |
 | `DELETE /api/bookings/holds/{holdId}` | 해당 계정의 좌석 선점을 해제합니다. |
-| `POST /api/bookings/holds/{holdId}/confirm` | 모의 결제로 예약을 확정합니다. 재시도 시 같은 예약을 반환합니다. |
+| `POST /api/bookings/holds/{holdId}/portone` | 선점한 좌석의 테스트 주문 번호와 PortOne 결제창에 필요한 값을 준비합니다. |
+| `POST /api/bookings/payments/{orderId}/portone/verify` | 로그인한 이용자의 주문을 PortOne에서 조회하고 승인 정보를 검증해 예약을 확정합니다. |
+| `POST /api/payments/portone/webhook` | 설정된 경우 서명된 PortOne 결제 완료 알림을 받고 같은 서버 검증을 실행합니다. |
+| `GET /api/bookings/payments/{orderId}` | 로그인한 계정의 승인 상태와 확정된 예약을 조회합니다. |
 | `GET /api/bookings` | 로그인 계정의 예약 내역을 조회합니다. |
 | `POST /api/bookings/{code}/cancel` | 로그인 계정의 예약을 취소합니다. |
 
-대기열 조회부터 예약 확정까지는 `X-Queue-Token`도 함께 보냅니다. 로그인 계정과 예약 내역은 기본 로컬 SQLite 파일 `data/teammate.db`에 저장되므로 서버를 다시 실행한 뒤에도 로그인하면 조회할 수 있습니다.
+대기열 조회, 좌석 선점 및 결제 준비 요청에는 `X-Queue-Token`도 함께 보냅니다. 로그인 계정과 예약 내역은 기본 로컬 SQLite 파일 `data/teammate.db`에 저장되므로 서버를 다시 실행한 뒤에도 로그인하면 조회할 수 있습니다.
+
+## PortOne KG이니시스 카드 테스트 결제
+
+[포트원 콘솔](https://admin.portone.io/)의 **결제 연동 → 연동 정보 → 채널 관리**에서 **테스트 연동 → KG이니시스 → V2 결제창 일반/정기결제 및 API 수기/정기결제**를 선택합니다. 일반결제 테스트 상점 ID로 `INIpayTest`를 선택합니다. 테스트 채널의 채널 키, 해당 상점의 상점 ID와 V2 API Secret을 백엔드 폴더의 로컬 `.env`에 설정한 뒤 Spring Boot를 다시 실행합니다. API Secret은 백엔드에서만 읽습니다.
+
+```dotenv
+PORTONE_STORE_ID=
+PORTONE_TEST_CHANNEL_KEY=
+PORTONE_API_SECRET=
+PORTONE_ORIGIN=http://localhost:5173
+```
+
+React는 설정한 주소에서 엽니다. 이메일 주소가 있는 계정으로 로그인하고 좌석을 선점한 뒤 휴대전화 번호를 입력해 **KG이니시스 테스트 결제창**을 엽니다. 결제 결과가 돌아오면 Spring Boot가 PortOne에 결제 ID를 조회합니다. 주문·상점·채널, KG이니시스 V2 테스트 카드 승인, 결제 금액 1,000원과 미취소 상태가 모두 일치할 때 예약을 한 건만 확정합니다. 결과가 대기 중이면 화면에서 상태를 다시 확인할 수 있습니다.
+
+입장 후 첫 결제를 시작하면 카드 인증을 위해 최대 3분을 확보합니다. 같은 입장에서 재시도할 때는 남은 시간으로 진행합니다. 선점 만료 뒤에 승인된 테스트 거래가 조회되면 화면에 거래 확인 상태가 표시됩니다.
+
+강의처럼 웹훅을 사용할 때는 포트원 콘솔에 공개 HTTPS의 `/api/payments/portone/webhook` 주소를 등록하고, 테스트 웹훅 버전을 `2024-04-25`로 지정합니다. 콘솔에서 발급한 서명 시크릿은 백엔드의 `PORTONE_WEBHOOK_SECRET`으로 설정합니다. 로컬 실행은 결제창 복귀 후 서버 조회로도 예약을 확정할 수 있습니다.
+
+PortOne은 KG이니시스 테스트 카드가 실제 승인되며 당일 자정 전에 자동 취소된다고 안내합니다. 예매 화면의 **예약 취소**는 실습 예약과 좌석을 처리합니다. 카드 승인·취소 내역은 카드사에서 확인합니다.
+
+[PortOne KG이니시스 V2 연동](https://developers.portone.io/opi/ko/integration/pg/v2/inicis-v2) · [채널 설정 및 테스트 승인 취소 안내](https://help.portone.io/content/inicis) · [웹훅 연동](https://developers.portone.io/opi/ko/integration/webhook/readme-v2)
 
 ## 서버 예약 API 실습
 
-백엔드가 실행 중일 때 백엔드 폴더의 다른 PowerShell에서 `./scripts/demo-reservation.ps1`을 실행하면 별도의 테스트 대기열에서 가상 좌석 `13A` 선점, 모의 결제 후 예약 확정, 중복 확정 요청의 응답까지 확인할 수 있습니다.
+백엔드가 실행 중일 때 백엔드 폴더의 다른 PowerShell에서 `./scripts/demo-reservation.ps1`을 실행하면 실습 대기열에서 가상 좌석 `13A`을 선점하고 결제 없는 예약 확정 요청이 차단되는지 확인할 수 있습니다.
 
 대기열 입장 요청으로 받은 토큰을 다음 요청의 `X-Queue-Token` 헤더에 넣습니다. `flightKey`는 실습용 항공편 식별자입니다.
 
@@ -77,7 +100,7 @@ python scripts/import-teammate-db.py "C:/Users/USER/Downloads/1201/all-is-well-t
 | `DELETE /api/reservations/queue` | 실습 세션이 대기열에서 나갑니다. 진행 중인 좌석 선점도 해제합니다. |
 | `POST /api/reservations/holds` | `{"flightKey":"GMP-CJU-DEMO","seats":["13A"]}`로 가상 좌석을 선점합니다. |
 | `DELETE /api/reservations/holds/{holdId}` | 해당 세션의 가상 좌석 선점을 해제합니다. |
-| `POST /api/reservations/holds/{holdId}/confirm` | 모의 결제가 성공한 예약을 확정합니다. 같은 토큰으로 재시도하면 유효기간 내에는 같은 예약 결과를 반환합니다. |
+| `POST /api/reservations/holds/{holdId}/confirm` | 결제 없는 확정 요청에는 `403 PAYMENT_REQUIRED`을 반환합니다. |
 
 기본 설정은 동시 입장 3명, 선점 2분, 세션당 분당 요청 60회입니다. 로컬 Redis가 실행 중이면 아래 설정으로 대기열·좌석·예약 상태를 Redis에서 원자적으로 갱신합니다. 회원 계정은 SQLite를 사용합니다. 실습용 메모리 저장소는 `BOOKING_STORE=memory`로 선택합니다.
 
@@ -125,7 +148,7 @@ python experiment/traffic_worker.py --train logs/dataset/train.jsonl --calibrate
 
 ## 로컬 비교 시험
 
-아래 실험은 루프백 주소에 별도의 Spring Boot 서버를 시작하고 격리된 SQLite와 가상 좌석으로 실행합니다. 기본 규칙과 AI 병행 방식에 같은 시나리오를 적용합니다. 학습과 기준 조정에 쓰는 세션은 비교 시험에 사용하지 않습니다.
+아래 실험은 테스트 클래스를 사용해 루프백 주소에 별도의 Spring Boot 서버를 시작합니다. 격리된 SQLite와 가상 좌석으로 기본 규칙과 AI 병행 방식에 같은 시나리오를 적용하며 실험 전용 예약 확정으로 카드 승인 없이 완료 지표를 측정합니다. 학습과 기준 조정에 쓰는 세션은 비교 시험에 사용하지 않습니다.
 
 | 시나리오 | 확인하는 내용 |
 |---|---|

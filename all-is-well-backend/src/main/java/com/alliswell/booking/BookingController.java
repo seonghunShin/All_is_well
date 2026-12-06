@@ -87,10 +87,9 @@ class BookingController {
     }
 
     @PostMapping("/holds/{holdId}/confirm")
-    ResponseEntity<ReservationService.BookingView> confirm(
-            HttpServletRequest request, @RequestHeader(name = TOKEN_HEADER, required = false) String token,
-            @PathVariable("holdId") String holdId) {
-        return privateResponse(reservations.confirm(owner(request), token, holdId));
+    void confirm(HttpServletRequest request) {
+        owner(request);
+        throw ReservationException.paymentRequired();
     }
 
     @GetMapping

@@ -45,6 +45,13 @@ class FlightContractTest {
     }
 
     @Test
+    void virtualFlightsAreNoLongerAvailableFromTheSearchApi() throws Exception {
+        mvc.perform(post("/api/flights/virtual").contentType(MediaType.APPLICATION_JSON).content(SEARCH))
+                .andExpect(status().isNotFound());
+        assertThat(client.calls.get()).isZero();
+    }
+
+    @Test
     void preservesTheReactSearchShapeAndMarksCacheHits() throws Exception {
         Map<String, Object> upstreamInput = Map.of(
                 "origin", "GMP", "destination", "CJU", "departure_date", DATE,

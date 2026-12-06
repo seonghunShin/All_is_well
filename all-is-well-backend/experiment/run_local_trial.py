@@ -21,6 +21,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 PORT_LINE = re.compile(r"Tomcat started on port (\d+)")
 QUEUE = "/api/reservations/queue"
 HOLDS = "/api/reservations/holds"
+TRIAL_APPLICATION = "com.alliswell.booking.LocalReservationTrialApplication"
 
 
 @dataclass(frozen=True)
@@ -88,8 +89,9 @@ def managed_process(command, directory, log_name):
 @contextmanager
 def server(jar, directory, mode):
     directory.mkdir()
-    command = ["java", "-jar", str(jar), "--server.port=0", "--server.address=127.0.0.1",
-               "--app.ignav.api-key=", "--booking.store=database", "--booking.admission-capacity=3",
+    command = ["java", f"-Dloader.path={jar.parent / 'test-classes'}", f"-Dloader.main={TRIAL_APPLICATION}",
+               "-cp", str(jar), "org.springframework.boot.loader.launch.PropertiesLauncher",
+               "--booking.store=database", "--booking.admission-capacity=3",
                "--spring.datasource.url=jdbc:sqlite:trial.db", "--booking.legacy-h2-file=",
                "--ADMIN_ID=", "--ADMIN_PASSWORD=",
                f"--traffic.mode={mode}", "--traffic.scores-file=scores.json",
@@ -165,7 +167,7 @@ def complete(port, response, case, shopper):
             selected = seats_in_row(own_row, shopper.party_size, offset)
             hold = http(port, HOLDS, "POST", {"flightKey": case.runId, "seats": selected}, token)
         time.sleep(.4)
-        receipt = http(port, f"{HOLDS}/{hold['holdId']}/confirm", "POST", token=token)
+        receipt = http(port, f"{HOLDS}/{hold['holdId']}/trial-confirm", "POST", token=token)
         case.confirmed = bool(receipt.get("reservationId"))
         if case.confirmed and set(receipt["seats"]) != set(selected):
             raise RuntimeError(f"Confirmed seat selection does not match scenario {case.runId}")
@@ -309,6 +311,10 @@ def main():
                         help="repeats of each scenario for both policies (default: 3)")
     arguments = parser.parse_args()
     jar = arguments.jar.resolve(strict=True)
+    trial_class = jar.parent / "test-classes" / Path(*TRIAL_APPLICATION.split(".")).with_suffix(".class")
+    if not trial_class.is_file():
+        parser.error(f"Trial launcher missing at {trial_class}. Build the backend with Maven package to compile test classes.")
+
     arguments.output.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="comparison-", dir=arguments.output.resolve()))
     train, calibrate = collect_training(jar, root)

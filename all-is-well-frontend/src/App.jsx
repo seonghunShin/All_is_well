@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import AdminPage from './AdminPage.jsx';
 import DestinationBanner from './DestinationBanner.jsx';
 import { requestJson } from './api';
+import { forgetPortOneOrder, getPortOneReturn, verifyPortOneOrder } from './portone';
 import { useServerBooking } from './useServerBooking';
 
 // 공항 목록 (Ignav는 3글자 IATA 코드를 사용합니다)
@@ -166,10 +167,6 @@ function sortFlights(list, sortOption) {
   return out;
 }
 
-function flightFare(flight, passengers) {
-  return flight.fare ?? (flight.virtual ? flight.price * passengers : flight.price);
-}
-
 function canReturnAfterArrival(outbound, inbound) {
   const arrival = Date.parse(outbound.arrivalUtc);
   const departure = Date.parse(inbound.departureUtc);
@@ -203,13 +200,42 @@ const SEAT_LAYOUTS = {
   first: { rows: 4, cols: ['A', null, 'F'] },
 };
 
+function PortOneTestPayment({ config, busy, status, expired, onPay, onRecheck }) {
+  const [phone, setPhone] = useState('');
+  const buyerTel = phone.replace(/\D/g, '');
+  const validPhone = /^0\d{8,10}$/.test(buyerTel);
+  const correctOrigin = !config.origin || config.origin === window.location.origin;
+  const blocked = busy || expired || status === 'review' || !correctOrigin;
+  const amount = formatPrice(config.amount, 'KRW');
+
+  return (
+    <section className="portone-payment" aria-labelledby="portone-payment-title">
+      <h3 id="portone-payment-title">KG이니시스 테스트 결제 (PortOne)</h3>
+      <p><strong>{amount}</strong>이 실제로 카드 승인됩니다. KG이니시스 테스트 카드 승인은 당일 자정 전 자동 취소돼요. 취소 여부는 카드 내역에서 확인해 주세요.</p>
+      {!correctOrigin && <p role="status">테스트 결제는 설정된 주소 {config.origin}에서 이용해 주세요.</p>}
+      <label htmlFor="portone-buyer-tel">결제용 휴대전화 번호</label>
+      <input id="portone-buyer-tel" type="tel" inputMode="tel" autoComplete="tel-national"
+        maxLength={14} placeholder="010-0000-0000" disabled={blocked} value={phone}
+        onChange={(event) => setPhone(event.target.value)} />
+      <button type="button" disabled={blocked || !validPhone} onClick={() => onPay(buyerTel)}>
+        {amount} 테스트 결제창 열기
+      </button>
+      {status === 'opening' && <p role="status">테스트 결제창을 여는 중이에요.</p>}
+      {status === 'pending' && <p role="status">카드 인증이 끝나면 서버에서 결제 결과를 확인해요.</p>}
+      {status === 'checking' && <p role="status">서버에서 테스트 결제 승인 여부를 확인하고 있어요.</p>}
+      {status === 'review' && <button type="button" onClick={onRecheck}>결제 결과 다시 확인</button>}
+    </section>
+  );
+}
+
 function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, onViewBookings, onRealLinks, onSearchAgain, onClose }) {
   const layout = SEAT_LAYOUTS[cabin] ?? SEAT_LAYOUTS.economy;
   const [legIndex, setLegIndex] = useState(0);
   const [selected, setSelected] = useState(() => flights.map(() => []));
   const offerIds = useMemo(() => flights.map((flight) => flight.offerId), [flights]);
   const booking = useServerBooking(offerIds, onBooked, onClose);
-  const { queue, availability, hold, done, error, errorStatus, searchRequired, busy, holdSeconds, close } = booking;
+  const { queue, availability, hold, done, error, errorStatus, searchRequired, busy, holdSeconds,
+    close, paymentConfig, paymentStatus, payWithPortOne, recheckPayment } = booking;
   const flight = flights[legIndex];
   const occupied = new Set(availability?.[legIndex]?.occupiedSeats ?? []);
   const seatFees = availability?.[legIndex]?.seatFees ?? {};
@@ -242,23 +268,23 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
   const feeTotal = hold?.seatFee ?? selections.reduce((total, seats, index) => (
     total + seats.reduce((sum, seat) => sum + (availability?.[index]?.seatFees[seat] ?? 0), 0)
   ), 0);
-  const fare = hold?.fare ?? flights.reduce((sum, item) => sum + flightFare(item, passengers), 0);
+  const fare = hold?.fare ?? flights.reduce((sum, item) => sum + item.price, 0);
   const currency = hold?.currency ?? flights[0].currency;
   const total = hold?.total ?? fare + feeTotal;
   const ready = selections.every((seats) => seats.length === passengers);
   const currentReady = sortedSeats.length === passengers;
   const hasNextLeg = legIndex < flights.length - 1;
   const waiting = queue?.state === 'WAITING';
+  const paymentAvailable = paymentConfig?.enabled && Number.isSafeInteger(paymentConfig.amount)
+    && paymentConfig.amount > 0;
   let primaryLabel = `좌석 ${passengers - sortedSeats.length}개를 더 선택해주세요`;
   if (currentReady) {
     primaryLabel = hasNextLeg ? '오는 편 좌석 선택' : '가는 편 좌석을 다시 확인해 주세요';
     if (!hasNextLeg && ready) primaryLabel = roundTrip ? '왕복 좌석 함께 선점하기' : '좌석 선점하기';
   }
-  if (hold) primaryLabel = holdSeconds > 0 ? '모의 결제하고 예약 확정' : '예약 확정 여부 확인';
   if (busy) primaryLabel = '처리 중…';
 
   const advance = () => {
-    if (hold) return booking.confirm();
     if (hasNextLeg) return setLegIndex(legIndex + 1);
     return booking.holdSeats(selections);
   };
@@ -303,10 +329,12 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
       <div role="dialog" aria-modal="true" aria-labelledby="seat-title" style={{ background: '#fff', borderRadius: '20px', width: '100%', maxWidth: '480px', maxHeight: '92vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '20px 24px 12px', borderBottom: '1px solid #e2e8f0', position: 'relative' }}>
           <button type="button" onClick={close} disabled={busy} aria-label="닫기" style={{ position: 'absolute', top: '14px', right: '16px', border: 'none', background: 'none', fontSize: '20px', cursor: 'pointer' }}>✕</button>
-          <h2 id="seat-title" style={{ fontSize: '20px', fontWeight: 900, margin: 0 }}>{done ? '예약이 완료됐어요 (데모)' : hold ? '모의 결제' : waiting ? '예약 입장 대기' : '좌석 선택'}</h2>
-          <div style={{ color: '#475569', fontSize: '14px', marginTop: '4px' }}>
-            {roundTrip && `${legIndex === 0 ? '가는 편' : '오는 편'} · `}{flight.airline} {flight.flightNums} · {flight.route} · {flight.date} {flight.depTime}
-          </div>
+          <h2 id="seat-title" style={{ fontSize: '20px', fontWeight: 900, margin: 0 }}>{done ? '예약이 완료됐어요 (데모)' : hold ? '결제 및 예약 확정' : waiting ? '예약 입장 대기' : '좌석 선택'}</h2>
+          {!hold && (
+            <div style={{ color: '#475569', fontSize: '14px', marginTop: '4px' }}>
+              {roundTrip && `${legIndex === 0 ? '가는 편' : '오는 편'} · `}{flight.airline} {flight.flightNums} · {flight.route} · {flight.date} {flight.depTime}
+            </div>
+          )}
         </div>
 
         {!done && !availability ? (
@@ -342,23 +370,37 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
                 ))}
               </div>
             )}
-            <div style={{ padding: '10px 24px 0', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-              {legend('#e0f2fe', '#7dd3fc', '선택 가능')}
-              {legend('#0284c7', '#0369a1', '내 좌석')}
-              {legend('#cbd5e1', '#cbd5e1', '선택 불가')}
-              {Object.values(seatFees).some((fee) => fee > 0) && legend('#fef3c7', '#f59e0b', '추가 요금')}
-            </div>
-            {!flight.virtual && (
-              <div style={{ margin: '10px 24px 0', background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6', borderRadius: '10px', padding: '8px 12px', fontSize: '12px' }}>
-                ℹ 연습용 예약이에요. 좌석 배치는 예시이고, 실제 항공사의 좌석 현황·발권·결제와는 무관해요.
+            {!hold && (
+              <div style={{ padding: '10px 24px 0', display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+                {legend('#e0f2fe', '#7dd3fc', '선택 가능')}
+                {legend('#0284c7', '#0369a1', '내 좌석')}
+                {legend('#cbd5e1', '#cbd5e1', '선택 불가')}
+                {Object.values(seatFees).some((fee) => fee > 0) && legend('#fef3c7', '#f59e0b', '추가 요금')}
               </div>
             )}
+            <div style={{ margin: '10px 24px 0', background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6', borderRadius: '10px', padding: '8px 12px', fontSize: '12px' }}>
+              ℹ 연습용 좌석 배치예요. 실제 항공권은 판매처에서 발권할 수 있어요.
+            </div>
             <div style={{ padding: '6px 24px 0', fontSize: '13px', color: '#64748b' }}>
               {hold ? (holdSeconds ? `좌석 선점 남은 시간 ${holdSeconds}초` : '선점 시간이 지났어요. 좌석을 다시 선택해 주세요.') : `${passengers}명 좌석을 골라주세요. (${sortedSeats.length}/${passengers})`}
             </div>
 
             <div style={{ overflowY: 'auto', padding: '12px 24px', flex: 1 }}>
-              {hold && roundTrip ? <BookingJourney record={hold} /> : <>
+              {hold ? (
+                <>
+                  <BookingJourney record={hold} />
+                  {paymentAvailable ? (
+                    <PortOneTestPayment config={paymentConfig} busy={busy} status={paymentStatus}
+                      expired={holdSeconds === 0} onPay={payWithPortOne} onRecheck={recheckPayment} />
+                  ) : (
+                    <p role="status">
+                      {paymentConfig === undefined
+                        ? 'PortOne 테스트 결제 설정을 확인하고 있어요.'
+                        : 'PortOne 테스트 결제를 이용할 수 없어요. 결제 설정을 확인한 뒤 다시 예약해 주세요.'}
+                    </p>
+                  )}
+                </>
+              ) : <>
               <div style={{ textAlign: 'center', color: '#94a3b8', fontSize: '12px', marginBottom: '8px' }}>✈ 비행기 앞쪽</div>
               <div style={{ display: 'flex', justifyContent: 'center', gap: '6px', marginBottom: '6px' }}>
                 <div style={{ width: '24px' }} />
@@ -376,29 +418,32 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
             </div>
 
             <div style={{ borderTop: '1px solid #e2e8f0', padding: '14px 24px 18px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: '#475569' }}>
-                <span>선택 좌석</span>
-                <strong style={{ color: '#0f172a' }}>{sortedSeats.length ? sortedSeats.join(', ') : '-'}</strong>
-              </div>
+              {!hold && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: '#475569' }}>
+                  <span>선택 좌석</span>
+                  <strong style={{ color: '#0f172a' }}>{sortedSeats.length ? sortedSeats.join(', ') : '-'}</strong>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '14px', color: '#475569', marginTop: '4px' }}>
-                <span>운임 {formatPrice(fare, currency)} (성인 {passengers}명){feeTotal > 0 ? ` + 좌석 ${formatPrice(feeTotal, currency)}` : ''}</span>
+                <span>{hold ? '가상 예약 금액' : `운임 ${formatPrice(fare, currency)} (성인 ${passengers}명)${feeTotal > 0 ? ` + 좌석 ${formatPrice(feeTotal, currency)}` : ''}`}</span>
                 <strong style={{ color: '#dc2626', fontSize: '18px' }}>{formatPrice(total, currency)}</strong>
               </div>
               {error && <p role="alert" style={{ color: '#991b1b', fontSize: '13px' }}>{error}{errorStatus === 429 && ' 잠시 후 다시 시도해 주세요.'}</p>}
-              <button
-                type="button"
-                disabled={busy || searchRequired || (!hold && (!currentReady || (!hasNextLeg && !ready)))}
-                onClick={advance}
-                style={{ marginTop: '12px', width: '100%', background: hold || currentReady ? '#0284c7' : '#94a3b8', color: '#fff', border: 'none', padding: '14px', borderRadius: '10px', fontSize: '16px', fontWeight: 900, cursor: 'pointer' }}
-              >
-                {primaryLabel}
-              </button>
-              {hold && (
-                <button type="button" disabled={busy} onClick={booking.changeSeats} style={{ marginTop: '8px', width: '100%', background: '#fff', color: '#0284c7', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px' }}>
+              {hold ? (
+                <button type="button" disabled={busy || paymentStatus === 'review'} onClick={booking.changeSeats} style={{ marginTop: '8px', width: '100%', background: '#fff', color: '#0284c7', border: '1px solid #cbd5e1', padding: '8px', borderRadius: '8px' }}>
                   좌석 다시 선택
                 </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || searchRequired || !currentReady || (!hasNextLeg && !ready)}
+                  onClick={advance}
+                  style={{ marginTop: '12px', width: '100%', background: currentReady ? '#0284c7' : '#94a3b8', color: '#fff', border: 'none', padding: '14px', borderRadius: '10px', fontSize: '16px', fontWeight: 900, cursor: 'pointer' }}
+                >
+                  {primaryLabel}
+                </button>
               )}
-              {error && !busy && (
+              {error && !busy && paymentStatus !== 'review' && (
                 <button type="button" onClick={searchRequired ? searchAgain : () => { setSelected(flights.map(() => [])); setLegIndex(0); void booking.restart(); }} style={{ marginTop: '8px', background: 'none', border: 'none', color: '#0284c7', fontWeight: 'bold' }}>
                   {searchRequired ? '항공권 다시 검색' : '대기열 다시 입장'}
                 </button>
@@ -412,12 +457,13 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
             <div style={{ textAlign: 'center', fontSize: '32px', fontWeight: 900, letterSpacing: '4px', color: '#0369a1' }}>{done.code}</div>
             <div style={{ background: '#f8fafc', borderRadius: '12px', padding: '14px 16px', marginTop: '16px', fontSize: '14px', lineHeight: 1.9 }}>
               <BookingJourney record={done} />
-              <div>💳 총 {formatPrice(done.total, done.currency)}</div>
+              <div>가상 예약 금액 {formatPrice(done.total, done.currency)}</div>
+              {['inicis', 'portone'].includes(done.paymentProvider) && (
+                <div><strong>KG이니시스 테스트 카드 승인 {formatPrice(done.paymentAmount, 'KRW')}</strong></div>
+              )}
             </div>
             <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', color: '#5b21b6', borderRadius: '10px', padding: '12px 14px', marginTop: '14px', fontSize: '13px' }}>
-              {flights.every((item) => item.virtual)
-                ? '가상 항공편이라 실제 예약·결제·발권은 이뤄지지 않았어요. 이 예약 번호는 연습용이에요. 예약 내역은 내 정보에서 확인할 수 있어요.'
-                : '실제 항공권이 발권된 것이 아니에요. 이 예약은 연습용이고, 실제로 구매하려면 판매처에서 예약해야 해요. 예약 내역은 내 정보에서 확인할 수 있어요.'}
+              연습용 예약이 완료됐어요. 테스트 카드 승인 취소 여부는 카드 내역에서 확인할 수 있어요.
             </div>
             <div style={{ display: 'flex', gap: '10px', marginTop: '16px' }}>
               <button type="button" onClick={onViewBookings} style={{ flex: 1, background: '#0284c7', color: '#fff', border: 'none', padding: '14px', borderRadius: '10px', fontSize: '16px', fontWeight: 900, cursor: 'pointer' }}>
@@ -427,7 +473,7 @@ function SeatSelectModal({ flights, cabin, passengers, bookingLinks, onBooked, o
                 닫기
               </button>
             </div>
-            {flights.filter((item) => !item.virtual).map((item) => (
+            {flights.map((item) => (
               <div key={item.id}>
                 <button type="button" onClick={() => onRealLinks(item.id)} style={{ marginTop: '10px', width: '100%', background: '#fff', color: '#0284c7', border: '1px solid #0284c7', padding: '12px', borderRadius: '10px', fontSize: '14px', fontWeight: 900, cursor: 'pointer' }}>
                   {roundTrip ? `${item.route} 판매처 링크 보기` : '판매처에서 실제 예약하기'}
@@ -495,7 +541,7 @@ function MyPage({ user, bookings, loading, error, onCancel, onBack }) {
 
       <h2 style={{ fontSize: '20px', fontWeight: 900, margin: '32px 0 6px' }}>내 예약 내역</h2>
       <div style={{ fontSize: '13px', color: '#64748b', marginBottom: '16px' }}>
-        연습용 예약 내역이에요. 실제 발권·결제는 이뤄지지 않아요. 실제 항공권은 판매처에서 직접 구매해야 해요.
+        연습용 예약 내역이에요. 실제 항공권은 판매처에서 직접 구매할 수 있어요.
       </div>
 
       {(error || cancelError) && <p role="alert" style={{ color: '#991b1b' }}>{cancelError || error}</p>}
@@ -504,7 +550,7 @@ function MyPage({ user, bookings, loading, error, onCancel, onBack }) {
         <div style={{ textAlign: 'center', padding: '50px 20px', background: '#fff', border: '1px solid #e2e8f0', borderRadius: '16px' }}>
           <div style={{ fontSize: '40px' }}>🧳</div>
           <div style={{ fontSize: '18px', fontWeight: 900, marginTop: '8px' }}>아직 예약 내역이 없어요</div>
-          <div style={{ color: '#64748b', marginTop: '6px' }}>검색 결과의 가상 항공편에서 예약을 연습해 보세요.</div>
+          <div style={{ color: '#64748b', marginTop: '6px' }}>항공권을 검색하고 원하는 항공편을 선택해 보세요.</div>
           <button type="button" onClick={onBack} style={{ marginTop: '16px', background: '#0284c7', color: '#fff', border: 'none', padding: '12px 24px', borderRadius: '10px', fontWeight: 900, cursor: 'pointer' }}>
             항공권 검색하러 가기
           </button>
@@ -549,8 +595,14 @@ function MyPage({ user, bookings, loading, error, onCancel, onBack }) {
 
               <div style={{ marginTop: '14px', paddingTop: '14px', borderTop: '1px dashed #cbd5e1', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                 <div>
-                  <span style={{ color: '#64748b', fontSize: '13px' }}>총 결제 금액(가상) </span>
+                  <span style={{ color: '#64748b', fontSize: '13px' }}>가상 예약 금액 </span>
                   <strong style={{ fontSize: '20px', color: canceled ? '#64748b' : '#dc2626', textDecoration: canceled ? 'line-through' : 'none' }}>{formatPrice(b.total, b.currency)}</strong>
+                  {['inicis', 'portone'].includes(b.paymentProvider) && (
+                    <p className="test-payment-receipt-note">
+                      KG이니시스 테스트 카드 승인 {formatPrice(b.paymentAmount, 'KRW')}.
+                      연습 예약 취소와 카드 승인 취소는 별도이며, 카드 승인 취소 여부는 카드 내역에서 확인할 수 있어요.
+                    </p>
+                  )}
                 </div>
 
                 {b.canCancel && (
@@ -596,9 +648,10 @@ export default function App() {
   const [searched, setSearched] = useState(null);
   const [searchLeg, setSearchLeg] = useState('outbound');
   const [outbound, setOutbound] = useState(null);
-  const [virtualFlights, setVirtualFlights] = useState(null);
-  const [virtualError, setVirtualError] = useState('');
   const [seatFlight, setSeatFlight] = useState(null);
+  const [paymentReturn, setPaymentReturn] = useState(getPortOneReturn);
+  const [paymentReturnNotice, setPaymentReturnNotice] = useState('');
+  const [paymentReturnAttempt, setPaymentReturnAttempt] = useState(0);
 
   const [user, setUser] = useState(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -616,6 +669,7 @@ export default function App() {
   const [pendingAction, setPendingAction] = useState(null); // 로그인 후 이어서 실행할 예약 동작
   const [loginForm, setLoginForm] = useState({ email: '', password: '' });
   const [signupForm, setSignupForm] = useState({ name: '', email: '', password: '' });
+  const checkingPaymentReturn = Boolean(paymentReturn && user && !paymentReturnNotice);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -662,6 +716,36 @@ export default function App() {
     return () => controller.abort();
   }, [user, bookingsRefresh]);
 
+  useEffect(() => {
+    if (!paymentReturn || !user) return undefined;
+    const controller = new AbortController();
+    const { orderId, paymentError } = paymentReturn;
+    verifyPortOneOrder(orderId, controller.signal, paymentError ? 0 : undefined)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        const confirmed = result.status === 'confirmed' && result.booking;
+        if (confirmed) {
+          setPaymentReturnNotice(`예약이 완료됐어요. 예약 번호 ${result.booking.code}`);
+          setBookingsLoading(true);
+          setBookingsRefresh((value) => value + 1);
+          setPage('mypage');
+        } else {
+          setPaymentReturnNotice(result.message || (paymentError
+            ? '결제가 완료되지 않았어요. 카드 승인 내역을 확인해 주세요.'
+            : '아직 카드 승인 결과를 확인하지 못했어요. 결제 결과를 다시 확인해 주세요.'));
+        }
+        if (confirmed || ['failed', 'expired'].includes(result.status)) {
+          forgetPortOneOrder(orderId);
+          window.history.replaceState(null, '', '/');
+          setPaymentReturn(null);
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setPaymentReturnNotice(error.message);
+      });
+    return () => controller.abort();
+  }, [paymentReturn, user, paymentReturnAttempt]);
+
   const loadFlights = async (snapshot, leg) => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -675,8 +759,6 @@ export default function App() {
     setResults([]);
     setMeta(null);
     setBooking({});
-    setVirtualFlights(null);
-    setVirtualError('');
 
     const query = {
       origin: leg === 'inbound' ? snapshot.arr : snapshot.dep,
@@ -685,14 +767,6 @@ export default function App() {
       adults: snapshot.passengers,
       cabin_class: snapshot.cabin,
     };
-    void postJson('/api/flights/virtual', query, ctrl.signal)
-      .then((data) => {
-        if (!ctrl.signal.aborted) setVirtualFlights(data.flights ?? []);
-      })
-      .catch((error) => {
-        if (!ctrl.signal.aborted) setVirtualError(error.message);
-      });
-
     try {
       const data = await postJson('/api/flights/search', query, ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -765,11 +839,6 @@ export default function App() {
     () => sortFlights(directOnly ? results.filter((f) => f.stops === 0) : results, sortOption),
     [results, directOnly, sortOption],
   );
-  const visibleVirtual = useMemo(
-    () => sortFlights((virtualFlights ?? []).filter((f) => !directOnly || f.stops === 0), sortOption),
-    [virtualFlights, directOnly, sortOption],
-  );
-
   const lowest = visible.length ? Math.min(...visible.map((f) => f.price)) : 0;
   const currency = visible[0]?.currency ?? 'KRW';
 
@@ -925,8 +994,8 @@ export default function App() {
   const choosingOutbound = roundTrip && !returning;
 
   const renderFlightCard = (f, isBest) => {
-    const b = f.virtual ? null : booking[f.id];
-    const paxText = f.virtual ? '1인 기준' : `성인 ${meta?.passengers ?? searched?.passengers ?? 1}명 기준`;
+    const b = booking[f.id];
+    const paxText = `성인 ${meta?.passengers ?? searched?.passengers ?? 1}명 기준`;
     let selectionError = '';
     if (returning && outbound) {
       if (outbound.currency !== f.currency) selectionError = '가는 편과 같은 통화의 오는 편을 선택해 주세요.';
@@ -948,8 +1017,7 @@ export default function App() {
     if (choosingOutbound) bookingLabel = '가는 편 선택';
     if (!f.offerId) bookingLabel = '연습 예약 불가';
     return (
-      <div key={f.id} style={{ background: '#fff', border: f.virtual ? '1px solid #ddd6fe' : isBest ? '2px solid #0284c7' : '1px solid #e2e8f0', borderRadius: '16px', padding: '24px', position: 'relative' }}>
-        {f.virtual && <div style={{ position: 'absolute', top: '-12px', left: '24px', background: '#7c3aed', color: '#fff', fontSize: '12px', fontWeight: 900, padding: '2px 10px', borderRadius: '10px' }}>가상 항공편 · 연습용</div>}
+      <div key={f.id} style={{ background: '#fff', border: isBest ? '2px solid #0284c7' : '1px solid #e2e8f0', borderRadius: '16px', padding: '24px', position: 'relative' }}>
         {isBest && <div style={{ position: 'absolute', top: '-12px', left: '24px', background: '#dc2626', color: '#fff', fontSize: '12px', fontWeight: 900, padding: '2px 10px', borderRadius: '10px' }}>최저가</div>}
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px', flexWrap: 'wrap' }}>
@@ -976,34 +1044,22 @@ export default function App() {
           <div style={{ flex: '1 1 160px', textAlign: 'right' }}>
             <div style={{ fontSize: '26px', fontWeight: 900, color: isBest ? '#dc2626' : '#0284c7' }}>{formatPrice(f.price, f.currency)}</div>
             <div style={{ fontSize: '13px', color: '#64748b' }}>{paxText}</div>
-            {f.virtual ? (
-              <button
-                disabled={!f.offerId || checkingAuth || Boolean(selectionError)}
-                onClick={startReservation}
-                style={{ marginTop: '8px', background: '#7c3aed', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer' }}
-              >
-                {bookingLabel}
-              </button>
-            ) : (
-              <>
+            <button
+              disabled={!f.offerId || checkingAuth || Boolean(selectionError)}
+              onClick={startReservation}
+              style={{ marginTop: '8px', background: '#0f172a', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer' }}
+            >
+              {bookingLabel}
+            </button>
+            {user && (
+              <div>
                 <button
-                  disabled={!f.offerId || checkingAuth || Boolean(selectionError)}
-                  onClick={startReservation}
-                  style={{ marginTop: '8px', background: '#0f172a', color: '#fff', border: 'none', padding: '10px 20px', borderRadius: '8px', fontWeight: 'bold', cursor: 'pointer' }}
+                  onClick={() => requireLogin({ type: 'links', id: f.id })}
+                  style={{ marginTop: '8px', border: 'none', background: 'none', color: '#0284c7', fontWeight: 'bold', cursor: 'pointer', textDecoration: 'underline', fontSize: '13px', padding: 0 }}
                 >
-                  {bookingLabel}
+                  {b?.open ? '판매처 링크 닫기' : '판매처 링크 보기'}
                 </button>
-                {user && (
-                  <div>
-                    <button
-                      onClick={() => requireLogin({ type: 'links', id: f.id })}
-                      style={{ marginTop: '8px', border: 'none', background: 'none', color: '#0284c7', fontWeight: 'bold', cursor: 'pointer', textDecoration: 'underline', fontSize: '13px', padding: 0 }}
-                    >
-                      {b?.open ? '판매처 링크 닫기' : '판매처 링크 보기'}
-                    </button>
-                  </div>
-                )}
-              </>
+              </div>
             )}
           </div>
         </div>
@@ -1011,7 +1067,7 @@ export default function App() {
         {selectionError && <p style={{ color: '#991b1b', marginBottom: 0 }}>{selectionError}</p>}
         {returning && outbound && !selectionError && (
           <p style={{ textAlign: 'right', color: '#0369a1', marginBottom: 0 }}>
-            왕복 운임 합계 {formatPrice(flightFare(outbound, searched.passengers) + flightFare(f, searched.passengers), f.currency)} · 성인 {searched.passengers}명
+            왕복 운임 합계 {formatPrice(outbound.price + f.price, f.currency)} · 성인 {searched.passengers}명
           </p>
         )}
 
@@ -1095,6 +1151,21 @@ export default function App() {
         </div>
       </header>
       {accountError && <p role="alert" style={{ textAlign: 'center', color: '#991b1b', padding: '8px' }}>{accountError}</p>}
+      {(paymentReturn || paymentReturnNotice) && (
+        <div className="portone-return-notice">
+          <p role="status">{checkingPaymentReturn
+            ? '테스트 결제 결과를 확인하고 있어요.'
+            : paymentReturnNotice || (checkingAuth
+              ? '로그인 상태를 확인하고 있어요.'
+              : user ? '테스트 결제 결과를 확인하고 있어요.' : '로그인하면 테스트 결제 결과를 확인할 수 있어요.')}</p>
+          {paymentReturn && paymentReturnNotice && user && !checkingPaymentReturn && (
+            <button type="button" onClick={() => {
+              setPaymentReturnNotice('');
+              setPaymentReturnAttempt((value) => value + 1);
+            }}>결제 결과 다시 확인</button>
+          )}
+        </div>
+      )}
 
       {page === 'mypage' && user && (
         <MyPage user={user} bookings={bookings} loading={bookingsLoading} error={bookingsError} onCancel={cancelBooking} onBack={() => setPage('home')} />
@@ -1178,7 +1249,7 @@ export default function App() {
               <p style={{ margin: '4px 0', color: '#475569' }}>{returning ? searched.arr : searched.dep} → {returning ? searched.dep : searched.arr} · {returning ? searched.returnDate : searched.date} · 성인 {searched.passengers}명 · {CABINS.find((c) => c.id === searched.cabin)?.label}</p>
               {returning && outbound && (
                 <>
-                  <p style={{ color: '#0369a1' }}>선택한 가는 편 · {outbound.airline} {outbound.flightNums} · {outbound.date} {outbound.depTime} · {formatPrice(flightFare(outbound, searched.passengers), outbound.currency)}</p>
+                  <p style={{ color: '#0369a1' }}>선택한 가는 편 · {outbound.airline} {outbound.flightNums} · {outbound.date} {outbound.depTime} · {formatPrice(outbound.price, outbound.currency)}</p>
                   <button type="button" onClick={reselectOutbound} style={{ border: '1px solid #0284c7', color: '#0369a1', background: '#fff', borderRadius: '8px', padding: '8px 12px' }}>가는 편 다시 선택</button>
                 </>
               )}
@@ -1217,7 +1288,7 @@ export default function App() {
                   {meta.observedAt && ` (조회: ${new Date(meta.observedAt).toLocaleString('ko-KR')}${meta.cached ? ', 저장된 결과' : ''})`}
                 </div>
                 <div style={{ fontSize: '13px', color: '#5b21b6', marginTop: '6px', fontWeight: 'bold' }}>
-                  ※ "예약하기"는 연습용이라 실제 발권·결제는 되지 않아요. 실제 구매는 "판매처 링크 보기"를 이용하세요.
+                  ※ "예약하기"는 연습용이에요. 실제 항공권 구매는 "판매처 링크 보기"를 이용하세요.
                 </div>
               </div>
 
@@ -1245,24 +1316,6 @@ export default function App() {
         </section>
       )}
 
-      {/* 가상 항공편 (예약 연습용) */}
-      {searched && (
-        <section style={{ maxWidth: '1000px', margin: '0 auto 60px', padding: '0 20px' }}>
-          <div style={{ background: '#f5f3ff', border: '1px solid #ddd6fe', borderRadius: '14px', padding: '16px 24px', marginBottom: '24px' }}>
-            <div style={{ fontSize: '18px', fontWeight: 900, color: '#5b21b6' }}>🧪 가상 항공편 · 예약 연습용 ({returning ? searched.arr : searched.dep} → {returning ? searched.dep : searched.arr})</div>
-            <div style={{ fontSize: '13px', color: '#6d28d9', marginTop: '4px' }}>
-              실제로 운항하는 항공편이 아니에요. 예약하기를 눌러 좌석 선택 흐름을 체험해 볼 수 있고, 결제나 발권은 되지 않아요.
-            </div>
-          </div>
-          {virtualError && <p role="alert" style={{ color: '#991b1b' }}>{virtualError} <button type="button" disabled={isLoading} onClick={() => void loadFlights(searched, searchLeg)}>다시 조회</button></p>}
-          {!virtualError && !virtualFlights && <p role="status">연습용 항공편을 찾고 있어요.</p>}
-          {virtualFlights?.length === 0 && <p>이 조건의 연습용 항공편이 없어요. 다른 날짜로 검색해 주세요.</p>}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-            {visibleVirtual.map((f) => renderFlightCard(f, false))}
-          </div>
-        </section>
-      )}
-
         </>
       )}
 
@@ -1280,7 +1333,13 @@ export default function App() {
             setSeatFlight(null);
             openBookings();
           }}
-          onClose={() => setSeatFlight(null)}
+          onClose={(unfinishedPayment) => {
+            setSeatFlight(null);
+            if (unfinishedPayment) {
+              setPaymentReturnNotice('');
+              setPaymentReturn(unfinishedPayment);
+            }
+          }}
         />
       )}
 

@@ -13,6 +13,7 @@ import static org.springframework.http.HttpStatus.UNAUTHORIZED;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -26,8 +27,12 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
+import com.alliswell.booking.BookingState.ApprovedPayment;
 import com.alliswell.booking.BookingState.Hold;
 import com.alliswell.booking.BookingState.Leg;
+import com.alliswell.booking.BookingState.PaymentOrder;
+import com.alliswell.booking.BookingState.PaymentProvider;
+import com.alliswell.booking.BookingState.PaymentStatus;
 import com.alliswell.booking.BookingState.Quote;
 import com.alliswell.booking.BookingState.Receipt;
 import com.alliswell.booking.BookingState.Status;
@@ -45,6 +50,10 @@ class ReservationService {
     private static final Pattern SEAT = Pattern.compile("[1-9][0-9]?[A-F]");
     private static final Pattern ROUTE = Pattern.compile("([A-Z]{3})\\s*→\\s*([A-Z]{3})");
     private static final long REQUEST_WINDOW_MS = 60_000L;
+    private static final long PAYMENT_WINDOW_MS = Duration.ofMinutes(3).toMillis();
+    private static final long PAYMENT_APPROVAL_MS = Duration.ofSeconds(15).toMillis();
+    private static final long PAYMENT_REVIEW_MS = Duration.ofMinutes(2).toMillis();
+    private static final long PAYMENT_HISTORY_MS = Duration.ofHours(48).toMillis();
 
     private final BookingStorage storage;
     private final BookingProperties properties;
@@ -227,6 +236,10 @@ class ReservationService {
             if (ticket == null || ticket.status() == COMPLETED) {
                 return new Action<>(null, null, null);
             }
+            Hold activeHold = currentHold(state, ticket);
+            if (activeHold != null) {
+                requireNoProcessingPayment(state, activeHold.holdId());
+            }
             state.tickets().remove(token);
             state.holds().values().removeIf(hold -> hold.sessionId().equals(ticket.sessionId()));
             admitWaiting(state, managed(owner), now, signals);
@@ -275,18 +288,197 @@ class ReservationService {
         withTicket("SEAT_RELEASE", owner, queueToken, (state, token, ticket, now, signals) -> {
             requireAdmission(ticket);
             requireHold(state, holdId, ticket);
+            requireNoProcessingPayment(state, holdId);
             state.holds().remove(holdId);
             state.tickets().put(token, ticket.afterRelease(now));
             return new Action<>(null, ticket.sessionId(), "RELEASED");
         });
     }
 
+    // Test fixtures only. HTTP bookings require verified provider approval.
     ReceiptView confirm(String queueToken, String holdId) {
         return receiptView(confirmReceipt(null, queueToken, holdId));
     }
 
     BookingView confirm(String owner, String queueToken, String holdId) {
         return bookingView(confirmReceipt(owner, queueToken, holdId), clock.millis());
+    }
+
+    PaymentView prepareInicis(String owner, String queueToken, String holdId, int amount) {
+        return preparePayment(owner, queueToken, holdId, amount, PaymentProvider.INICIS);
+    }
+
+    PaymentView preparePayment(String owner, String queueToken, String holdId, int amount, PaymentProvider provider) {
+        return withTicket("PAYMENT_PREPARE", owner, queueToken, (state, token, ticket, now, signals) -> {
+            requireAdmission(ticket);
+            Hold hold = requireHold(state, holdId, ticket);
+            if (hold.inventoryLegs().stream().anyMatch(leg -> leg.quote() == null || !"real".equals(leg.quote().kind()))) {
+                throw new ReservationException(GONE, "OFFER_EXPIRED", "실제 항공편을 다시 검색해 주세요.");
+            }
+            requireBookingCapacity(state, owner);
+            PaymentOrder pending = null;
+            boolean startedCheckout = false;
+            for (PaymentOrder order : state.payments().values()) {
+                if (!owner.equals(order.owner())) {
+                    continue;
+                }
+                if (order.status() == PaymentStatus.REVIEW) {
+                    throw new ReservationException(CONFLICT, "PAYMENT_REVIEW", "이전 카드 테스트 거래를 확인해 주세요.");
+                }
+                if (order.status() == PaymentStatus.PROCESSING) {
+                    throw paymentInProgress();
+                }
+                if (order.status() == PaymentStatus.PENDING && holdId.equals(order.holdId())) {
+                    if (order.provider() != provider) {
+                        throw paymentInProgress();
+                    }
+                    pending = order;
+                }
+                startedCheckout |= token.equals(order.queueToken());
+            }
+            if (pending != null) {
+                return new Action<>(paymentView(state, pending, now), ticket.sessionId(), "ALREADY_PREPARED");
+            }
+            if (!startedCheckout) {
+                // A first checkout may start close to the admission deadline.
+                hold = keepSeatsForCheckout(state, token, ticket, hold, now + PAYMENT_WINDOW_MS);
+            }
+            String orderId = UUID.randomUUID().toString();
+            PaymentOrder order = new PaymentOrder(orderId, holdId, owner, token, amount,
+                    hold.expiresAt(), PaymentStatus.PENDING, now, provider);
+            state.payments().put(orderId, order);
+            return new Action<>(paymentView(state, order, now), ticket.sessionId(), "PREPARED");
+        });
+    }
+
+    PaymentView payment(String owner, String orderId) {
+        return update("PAYMENT_STATUS", owner, null, false, (state, token, ticket, now, signals) -> {
+            PaymentOrder order = state.payments().get(orderId);
+            if (order == null || !owner.equals(order.owner())) {
+                throw new ReservationException(NOT_FOUND, "PAYMENT_NOT_FOUND", "결제 요청을 찾을 수 없어요.");
+            }
+            return new Action<>(paymentView(state, order, now), null, null);
+        });
+    }
+
+    PaymentOrder portOneOrder(String owner, String orderId) {
+        return update("PAYMENT_STATUS", owner, null, false, (state, token, ticket, now, signals) -> {
+            PaymentOrder order = state.payments().get(orderId);
+            boolean available = order != null && order.provider() == PaymentProvider.PORTONE
+                    && (owner == null || owner.equals(order.owner()));
+            return new Action<>(available ? order : null, null, null);
+        });
+    }
+
+    PaymentAttempt claimInicis(String orderId) {
+        return update("PAYMENT_AUTH", null, null, false, (state, token, ticket, now, signals) -> {
+            PaymentOrder order = state.payments().get(orderId);
+            if (order == null || order.provider() != PaymentProvider.INICIS || order.status() != PaymentStatus.PENDING) {
+                return new Action<>(null, null, null);
+            }
+            Ticket admitted = state.tickets().get(order.queueToken());
+            if (admitted == null || admitted.status() != ADMITTED || !order.owner().equals(admitted.owner())) {
+                state.payments().put(orderId, order.withStatus(PaymentStatus.FAILED, now));
+                return new Action<>(null, null, null);
+            }
+            Hold hold = requireHold(state, order.holdId(), admitted);
+            requireBookingCapacity(state, order.owner());
+            keepSeatsForCheckout(state, order.queueToken(), admitted, hold, now + PAYMENT_APPROVAL_MS);
+            state.payments().put(orderId, order.withStatus(PaymentStatus.PROCESSING, now));
+            return new Action<>(new PaymentAttempt(order.amount()), hold.sessionId(), "PROCESSING");
+        });
+    }
+
+    private static Hold keepSeatsForCheckout(BookingState state, String token, Ticket ticket, Hold hold,
+                                             long deadline) {
+        long expiresAt = deadline;
+        for (Leg leg : hold.inventoryLegs()) {
+            if (leg.quote() != null) {
+                expiresAt = Math.min(expiresAt, leg.quote().departureAt());
+            }
+        }
+        if (expiresAt <= hold.expiresAt()) {
+            return hold;
+        }
+        Hold extended = hold.withExpiry(expiresAt);
+        state.holds().put(hold.holdId(), extended);
+        if (expiresAt > ticket.expiresAt()) {
+            state.tickets().put(token, ticket.withStatus(ADMITTED, expiresAt));
+        }
+        return extended;
+    }
+
+    void closeInicis(String orderId) {
+        updatePaymentStatus(orderId, PaymentProvider.INICIS, PaymentStatus.PENDING, PaymentStatus.FAILED);
+    }
+
+    void failInicis(String orderId, String status) {
+        PaymentStatus outcome = "review".equals(status) ? PaymentStatus.REVIEW : PaymentStatus.FAILED;
+        updatePaymentStatus(orderId, PaymentProvider.INICIS, PaymentStatus.PROCESSING, outcome);
+    }
+
+    void failPortOne(String orderId, PaymentStatus status) {
+        updatePaymentStatus(orderId, PaymentProvider.PORTONE, PaymentStatus.PENDING, status);
+    }
+
+    private void updatePaymentStatus(String orderId, PaymentProvider provider, PaymentStatus expected, PaymentStatus next) {
+        update("PAYMENT_RESULT", null, null, false, (state, token, ticket, now, signals) -> {
+            PaymentOrder order = state.payments().get(orderId);
+            if (order != null && order.provider() == provider && order.status() == expected) {
+                state.payments().put(orderId, order.withStatus(next, now));
+            }
+            return new Action<>(null, null, null);
+        });
+    }
+
+    PaymentView confirmInicis(String orderId, String tid) {
+        return confirmPayment(orderId, tid, PaymentProvider.INICIS, PaymentStatus.PROCESSING);
+    }
+
+    PaymentView confirmPortOne(String orderId, String transactionId) {
+        return confirmPayment(orderId, transactionId, PaymentProvider.PORTONE, PaymentStatus.PENDING);
+    }
+
+    private PaymentView confirmPayment(String orderId, String transactionId, PaymentProvider provider,
+                                       PaymentStatus expected) {
+        return update("BOOKING_CONFIRM", null, null, false, (state, token, ticket, now, signals) -> {
+            PaymentOrder order = state.payments().get(orderId);
+            if (order == null || order.provider() != provider) {
+                throw new ReservationException(CONFLICT, "PAYMENT_STATE_CHANGED", "결제 상태를 확인해 주세요.");
+            }
+            if (order.status() != expected) {
+                if (provider == PaymentProvider.INICIS) {
+                    throw new ReservationException(CONFLICT, "PAYMENT_STATE_CHANGED", "결제 상태를 확인해 주세요.");
+                }
+                if (order.status() == PaymentStatus.EXPIRED || order.status() == PaymentStatus.FAILED) {
+                    order = order.withStatus(PaymentStatus.REVIEW, now);
+                    state.payments().put(orderId, order);
+                }
+                return new Action<>(paymentView(state, order, now), null, null);
+            }
+            Ticket admitted = state.tickets().get(order.queueToken());
+            if (admitted == null || !order.owner().equals(admitted.owner())) {
+                throw new ReservationException(GONE, "HOLD_EXPIRED", "결제 중 좌석 선점 시간이 끝났어요.");
+            }
+            requireAdmission(admitted);
+            Hold hold = requireHold(state, order.holdId(), admitted);
+            ApprovedPayment payment = new ApprovedPayment(orderId, transactionId, order.amount(), provider);
+            finishReceipt(state, order.owner(), order.queueToken(), admitted, hold, now, signals, payment);
+            PaymentOrder confirmed = order.withStatus(PaymentStatus.CONFIRMED, now);
+            state.payments().put(orderId, confirmed);
+            return new Action<>(paymentView(state, confirmed, now), admitted.sessionId(), "CONFIRMED");
+        });
+    }
+
+    private static void requireNoProcessingPayment(BookingState state, String holdId) {
+        if (state.payments().values().stream().anyMatch(order -> holdId.equals(order.holdId())
+                && order.status() == PaymentStatus.PROCESSING)) {
+            throw paymentInProgress();
+        }
+    }
+
+    private static ReservationException paymentInProgress() {
+        return new ReservationException(CONFLICT, "PAYMENT_IN_PROGRESS", "카드 테스트 결제 결과를 확인해 주세요.");
     }
 
     private Receipt confirmReceipt(String owner, String queueToken, String holdId) {
@@ -297,20 +489,35 @@ class ReservationService {
             }
             requireAdmission(ticket);
             Hold hold = requireHold(state, holdId, ticket);
-            long count = state.receipts().values().stream()
-                    .filter(receipt -> managed(receipt.owner()) == managed(owner))
-                    .count();
-            if (count >= properties.maxReservations()) {
-                throw new ReservationException(CONFLICT, "BOOKING_LIMIT", "모의 예약 저장 한도에 도달했어요.");
+            if (state.payments().values().stream().anyMatch(order -> holdId.equals(order.holdId())
+                    && (order.status() == PaymentStatus.PENDING || order.status() == PaymentStatus.PROCESSING
+                            || order.status() == PaymentStatus.REVIEW))) {
+                throw paymentInProgress();
             }
-            Receipt receipt = new Receipt(UUID.randomUUID().toString(), ticket.sessionId(),
-                    hold.flightKey(), hold.seats(), now, owner, hold.quote(), null, hold.inventoryLegs());
-            state.receipts().put(holdId, receipt);
-            state.holds().remove(holdId);
-            state.tickets().put(token, ticket.withStatus(COMPLETED, now + properties.receiptTtl().toMillis()));
-            admitWaiting(state, managed(owner), now, signals);
+            Receipt receipt = finishReceipt(state, owner, token, ticket, hold, now, signals, null);
             return new Action<>(receipt, ticket.sessionId(), "CONFIRMED");
         });
+    }
+
+    private Receipt finishReceipt(BookingState state, String owner, String token, Ticket ticket, Hold hold,
+                                  long now, List<Signal> signals, ApprovedPayment payment) {
+        requireBookingCapacity(state, owner);
+        Receipt receipt = new Receipt(UUID.randomUUID().toString(), ticket.sessionId(), hold.flightKey(),
+                hold.seats(), now, owner, hold.quote(), null, hold.inventoryLegs(), payment);
+        state.receipts().put(hold.holdId(), receipt);
+        state.holds().remove(hold.holdId());
+        state.tickets().put(token, ticket.withStatus(COMPLETED, now + properties.receiptTtl().toMillis()));
+        admitWaiting(state, managed(owner), now, signals);
+        return receipt;
+    }
+
+    private void requireBookingCapacity(BookingState state, String owner) {
+        long count = state.receipts().values().stream()
+                .filter(receipt -> managed(receipt.owner()) == managed(owner))
+                .count();
+        if (count >= properties.maxReservations()) {
+            throw new ReservationException(CONFLICT, "BOOKING_LIMIT", "모의 예약 저장 한도에 도달했어요.");
+        }
     }
 
     private <T> T withTicket(String action, String owner, String queueToken, Operation<T> operation) {
@@ -376,6 +583,21 @@ class ReservationService {
             signals.add(new Signal(hold.sessionId(), "HOLD_EXPIRED", "EXPIRED"));
             return true;
         });
+        state.payments().replaceAll((id, order) -> {
+            if (order.status() == PaymentStatus.PENDING) {
+                if (order.expiresAt() <= now) {
+                    return order.withStatus(PaymentStatus.EXPIRED, now);
+                }
+                if (!state.holds().containsKey(order.holdId())) {
+                    return order.withStatus(PaymentStatus.FAILED, now);
+                }
+            }
+            if (order.status() == PaymentStatus.PROCESSING && now - order.updatedAt() >= PAYMENT_REVIEW_MS) {
+                return order.withStatus(PaymentStatus.REVIEW, now);
+            }
+            return order;
+        });
+        state.payments().values().removeIf(order -> now - order.updatedAt() >= PAYMENT_HISTORY_MS);
     }
 
     private void admitWaiting(BookingState state, boolean managed, long now, List<Signal> signals) {
@@ -548,7 +770,22 @@ class ReservationService {
                 quote.kind(), quote.flightId(), quote.airline(), quote.flightNums(), quote.route(), quote.date(),
                 quote.depTime(), quote.arrTime(), quote.dayDiff(), quote.durationMin(), quote.cabin(),
                 quote.passengers(), receipt.seats(), sum(legs, LegView::fare), sum(legs, LegView::seatFee),
-                sum(legs, LegView::total), quote.currency(), canceledAt == null && quote.departureAt() > now, legs);
+                sum(legs, LegView::total), quote.currency(), canceledAt == null && quote.departureAt() > now, legs,
+                receipt.payment() == null ? null : receipt.payment().provider().name().toLowerCase(Locale.ROOT),
+                receipt.payment() == null ? null : receipt.payment().amount());
+    }
+
+    private static PaymentView paymentView(BookingState state, PaymentOrder order, long now) {
+        Receipt receipt = order.status() == PaymentStatus.CONFIRMED ? state.receipts().get(order.holdId()) : null;
+        String message = switch (order.status()) {
+            case FAILED -> "테스트 결제가 완료되지 않았어요. 좌석 선점 시간이 남아 있으면 다시 시도해 주세요.";
+            case EXPIRED -> "결제 시간이 끝나 좌석이 해제됐어요. 좌석을 다시 선택해 주세요.";
+            case REVIEW -> "카드 승인 또는 취소 결과를 확인해야 해요. 같은 결제를 다시 시도하지 마세요.";
+            default -> null;
+        };
+        return new PaymentView(order.orderId(), Instant.ofEpochMilli(order.expiresAt()),
+                order.status().name().toLowerCase(Locale.ROOT),
+                receipt == null ? null : bookingView(receipt, now), message);
     }
 
     private static List<LegView> legViews(List<Leg> legs) {
@@ -571,6 +808,8 @@ class ReservationService {
     public record ReceiptView(String reservationId, String flightKey, List<String> seats, Instant confirmedAt) {}
     public record AvailabilityView(List<String> occupiedSeats, Map<String, Integer> seatFees) {}
     public record HoldSelection(String offerId, List<String> seats) {}
+    public record PaymentAttempt(int amount) {}
+    public record PaymentView(String orderId, Instant expiresAt, String status, BookingView booking, String message) {}
     public record HoldPriceView(String holdId, Instant expiresAt, BigDecimal total,
                                 BigDecimal seatFee, BigDecimal fare, String currency, List<LegView> legs) {
         public HoldPriceView(String holdId, Instant expiresAt, BigDecimal total,
@@ -588,7 +827,7 @@ class ReservationService {
                               String date, String depTime, String arrTime, int dayDiff, Integer durationMin,
                               String cabin, int passengers, List<String> seats, BigDecimal fare,
                               BigDecimal seatFee, BigDecimal total, String currency, boolean canCancel,
-                              List<LegView> legs) {
+                              List<LegView> legs, String paymentProvider, Integer paymentAmount) {
         public BookingView(String code, String status, Instant bookedAt, Instant canceledAt,
                            String kind, String flightId, String airline, String flightNums, String route,
                            String date, String depTime, String arrTime, int dayDiff, Integer durationMin,
@@ -596,7 +835,7 @@ class ReservationService {
                            BigDecimal seatFee, BigDecimal total, String currency, boolean canCancel) {
             this(code, status, bookedAt, canceledAt, kind, flightId, airline, flightNums, route, date,
                     depTime, arrTime, dayDiff, durationMin, cabin, passengers, seats, fare, seatFee,
-                    total, currency, canCancel, List.of());
+                    total, currency, canCancel, List.of(), null, null);
         }
     }
 
